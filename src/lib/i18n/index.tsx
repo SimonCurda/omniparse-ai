@@ -17,9 +17,11 @@ import {
 //      (so server-rendered pages can read it via Cookie header — used for
 //      setting <html lang> properly on subsequent navigations)
 //
-// On first load (no localStorage), we use detectBrowserLanguage() which
-// checks navigator.languages. This means a Czech visitor's first page load
-// will already be in Czech — no flashing English first.
+// On first load (no localStorage), we ONLY call detectBrowserLanguage() when
+// the admin has enabled the `locale_auto_detect` feature flag (default OFF).
+// When OFF (the default), every visitor gets English — no Czech switching.
+// When ON, a Czech visitor's first page load detects Czech from
+// navigator.languages. Czech translations stay in translations.ts regardless.
 //
 // USAGE:
 //   const { t, lang, setLang } = useI18n();
@@ -44,22 +46,39 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   // language after hydration.
   const [lang, setLangState] = useState<Language>(DEFAULT_LANGUAGE);
 
-  // On mount: load saved language or detect from browser
+  // On mount: load saved language, or (only if the admin has enabled
+  // locale_auto_detect) detect from the browser. Default OFF → English.
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY) as Language | null;
-      if (stored === 'en' || stored === 'cz') {
-        setLangState(stored);
-        return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const stored = localStorage.getItem(STORAGE_KEY) as Language | null;
+        if (stored === 'en' || stored === 'cz' || stored === 'sk' || stored === 'de') {
+          setLangState(stored);
+          return;
+        }
+        // No saved preference → only auto-detect when the admin has enabled it.
+        // Fetch the public flag (landing is pre-login, so the endpoint is
+        // intentionally unauthenticated). Default OFF → stay on English.
+        let autoDetect = false;
+        try {
+          const res = await fetch('/api/feature-flags/public', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            autoDetect = data?.locale_auto_detect === true;
+          }
+        } catch {
+          // network/SSR error → keep default (OFF → English)
+        }
+        if (autoDetect && !cancelled) {
+          const detected = detectBrowserLanguage();
+          if (detected !== DEFAULT_LANGUAGE) setLangState(detected);
+        }
+      } catch {
+        // localStorage may be unavailable (incognito, SSR) — keep default
       }
-      // No saved preference → detect from browser
-      const detected = detectBrowserLanguage();
-      if (detected !== DEFAULT_LANGUAGE) {
-        setLangState(detected);
-      }
-    } catch {
-      // localStorage may be unavailable (incognito, SSR) — keep default
-    }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   // Sync <html lang> attribute + cookie whenever language changes
