@@ -35,15 +35,27 @@ function RotatingHeadline() {
   return (
     <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight leading-tight text-foreground">
       {t('hero.title.prefix')}{' '}
-      <span className="relative inline-block">
-        {/* The rotating phrase — keyed by index so it re-mounts and replays
-            the CSS animation on each change. */}
-        <span
-          key={index}
-          className="text-primary inline-block animate-headline-fade"
-        >
-          {t(TAGLINE_KEYS[index])}
-        </span>
+      {/* All taglines overlap in a single inline-grid cell (col-start-1
+          row-start-1). The cell sizes to the tallest + widest tagline, so
+          the phrase area keeps a constant width/height regardless of which
+          tagline is active — no layout shift / page jump when a tagline
+          wraps to two lines. Only the active tagline is visible + animated;
+          the rest are opacity-0 (still sized, so the cell is stable). */}
+      <span className="inline-grid">
+        {TAGLINE_KEYS.map((key, i) => (
+          <span
+            key={i}
+            aria-hidden={i !== index}
+            className={
+              'col-start-1 row-start-1 ' +
+              (i === index
+                ? 'text-primary animate-headline-fade'
+                : 'opacity-0')
+            }
+          >
+            {t(key)}
+          </span>
+        ))}
       </span>
     </h1>
   );
