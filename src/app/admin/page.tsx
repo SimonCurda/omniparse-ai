@@ -9,7 +9,7 @@ import {
   Cpu, CheckCircle2, XCircle, Bug, Activity,
   FlaskConical, BookOpen, DatabaseBackup, Scale, Sparkles,
   Link as LinkIcon, Database, Cloud, CreditCard, Cookie, Github, ExternalLink,
-  Plus, X, Save, Globe, EllipsisVertical, Download, Beaker,
+  Plus, X, Save, Globe, EllipsisVertical, Download, Beaker, Map,
 } from 'lucide-react';
 import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { ModelTesterTab } from '@/components/admin/model-tester-tab';
+import { RoadmapTab } from '@/components/admin/roadmap-tab';
 import * as LucideIcons from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -158,7 +159,7 @@ export default function AdminPage() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'high' | 'medium' | 'low' | 'frozen'>('all');
-  const [tab, setTab] = useState<'accounts' | 'hidden' | 'deleted' | 'providers' | 'flags' | 'modelhealth' | 'modeltester' | 'links'>('accounts');
+  const [tab, setTab] = useState<'accounts' | 'hidden' | 'deleted' | 'providers' | 'flags' | 'modelhealth' | 'modeltester' | 'links' | 'roadmap'>('accounts');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [providersLoading, setProvidersLoading] = useState(false);
@@ -204,7 +205,7 @@ export default function AdminPage() {
     // /api-test). The API Tester link passes ?tab=<current> so "Back to
     // Admin" can return to the same tab instead of the default 'accounts'.
     const tabParam = urlParams.get('tab');
-    if (tabParam && ['accounts', 'hidden', 'deleted', 'providers', 'flags', 'modelhealth', 'modeltester', 'links'].includes(tabParam)) {
+    if (tabParam && ['accounts', 'hidden', 'deleted', 'providers', 'flags', 'modelhealth', 'modeltester', 'links', 'roadmap'].includes(tabParam)) {
       setTab(tabParam as typeof tab);
     }
   }, []);
@@ -891,6 +892,10 @@ export default function AdminPage() {
             <button onClick={() => setTab('links')}
               className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${tab === 'links' ? 'border-amber-500 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
               <LinkIcon className="h-4 w-4 inline mr-1.5" /> Links
+            </button>
+            <button onClick={() => setTab('roadmap')}
+              className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${tab === 'roadmap' ? 'border-amber-500 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
+              <Map className="h-4 w-4 inline mr-1.5" /> Roadmap
             </button>
           </div>
 
@@ -1585,6 +1590,10 @@ export default function AdminPage() {
         )}
 
         {/* === LINKS TAB === */}
+        {tab === 'roadmap' && (
+          <RoadmapTab />
+        )}
+
         {tab === 'links' && (
           <div className="space-y-6">
             <div className="rounded-xl border border-border bg-card p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
