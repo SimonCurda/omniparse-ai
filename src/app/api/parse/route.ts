@@ -4,6 +4,7 @@ import { db } from '@/lib/db';
 import { getUserFromRequest, hasFeature, PLAN_LIMITS } from '@/lib/auth';
 import { fireWebhook } from '@/lib/webhook';
 import { checkMonthlyParseLimit, incrementMonthlyParseCount } from '@/lib/parse-limit';
+import { extractIdentityFields, verifyIdentityFields } from '@/lib/verify-fields';
 import {
   runValidationRules,
   runVarianceChecks,
@@ -1235,9 +1236,23 @@ export async function POST(req: NextRequest) {
       if (pendingReviewId) customFieldValues.pendingReviewId = pendingReviewId;
     }
 
+    // ─── Deterministic identity verification (IBAN / IČO) ───────────────
+    // Pure-code checksum validation — no AI calls, no credits. A single
+    // hallucinated digit in an IBAN or IČO is the most expensive OCR failure
+    // mode (wrong bank account = money lost), and both fields carry built-in
+    // checksums designed to catch exactly that. IČO is validated ONLY when
+    // the vendor is detected as Czech (VAT/IBAN prefix) so foreign company
+    // IDs are never falsely flagged.
+    const identityFields = extractIdentityFields({
+      customFields: customFieldValues,
+      rawExtraction: parsed as Record<string, unknown>,
+    });
+    const identityChecks = verifyIdentityFields(identityFields);
+
     // Combine validation + variance into full results
     const fullValidationResults = {
       ...validationResults,
+      rules: [...validationResults.rules, ...identityChecks],
       varianceChecks,
       tamperingCheck,
     };
@@ -1247,6 +1262,10 @@ export async function POST(req: NextRequest) {
     if (varianceChecks.some((v) => v.status === 'reject')) validationStatus = 'fail';
     else if (varianceChecks.some((v) => v.status === 'warn') && validationStatus === 'pass') validationStatus = 'warning';
     if (tamperingCheck.isSuspicious) validationStatus = 'fail';
+    // Identity checksum failures (IBAN mod-97, Czech IČO mod-11) — an 'error'
+    // (e.g. IBAN) sends the invoice to review; a 'warning' only flags it.
+    if (identityChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
+    else if (identityChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
 
     // ─── NULL byte sanitization ──────────────────────────────────────────
     // Vision models occasionally emit NUL (\u0000) bytes — typically when
