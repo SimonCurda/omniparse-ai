@@ -6,6 +6,12 @@ import { fireWebhook } from '@/lib/webhook';
 import { checkMonthlyParseLimit, incrementMonthlyParseCount } from '@/lib/parse-limit';
 import { extractIdentityFields, verifyIdentityFields } from '@/lib/verify-fields';
 import {
+  findVendorProfile,
+  checkVendorProfile,
+  updateVendorProfile,
+  type VendorIdentity,
+} from '@/lib/vendor-profiles';
+import {
   runValidationRules,
   runVarianceChecks,
   normalizeInvoiceData,
@@ -1249,10 +1255,49 @@ export async function POST(req: NextRequest) {
     });
     const identityChecks = verifyIdentityFields(identityFields);
 
+    // ─── Vendor profile check (deterministic, no AI) ────────────────────
+    // Known vendor? Compare this extraction's identity fields + amount
+    // against the learned profile and FLAG mismatches as warnings (possible
+    // hallucinations — a human decides). Never auto-changes anything.
+    // Best-effort: wrapped in try/catch so a missing table (pre-migration)
+    // or transient error can never block parsing.
+    const pickStrField = (keys: string[]): string | null => {
+      for (const k of keys) {
+        const v = (parsed as Record<string, unknown>)[k];
+        if (typeof v === 'string' && v.trim()) return v;
+      }
+      return null;
+    };
+    const vendorIdentity: VendorIdentity = {
+      vendorName: (parsed.vendor as string) || null,
+      vatId: identityFields.vatId,
+      iban: identityFields.iban,
+      ico: identityFields.ico,
+      email: pickStrField(['email', 'emailAddress']),
+      phone: pickStrField(['phone', 'phone_number', 'telephone']),
+      address: pickStrField(['address', 'vendorAddress']),
+    };
+    let vendorProfileChecks: import('@/lib/invoice-engine').ValidationRuleResult[] = [];
+    try {
+      if (vendorIdentity.vendorName) {
+        const profile = await findVendorProfile(auth.userId, vendorIdentity);
+        if (profile) {
+          vendorProfileChecks = checkVendorProfile(
+            profile,
+            vendorIdentity,
+            typeof parsed.total === 'number' ? parsed.total : (typeof parsed.amount === 'number' ? parsed.amount : null),
+            (parsed.currency as string) || null,
+          );
+        }
+      }
+    } catch {
+      // Vendor profiles are best-effort — never block the parse.
+    }
+
     // Combine validation + variance into full results
     const fullValidationResults = {
       ...validationResults,
-      rules: [...validationResults.rules, ...identityChecks],
+      rules: [...validationResults.rules, ...identityChecks, ...vendorProfileChecks],
       varianceChecks,
       tamperingCheck,
     };
@@ -1266,6 +1311,10 @@ export async function POST(req: NextRequest) {
     // (e.g. IBAN) sends the invoice to review; a 'warning' only flags it.
     if (identityChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
     else if (identityChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
+    // Vendor-profile mismatches are always warnings (possible OCR error OR
+    // genuine vendor change — flag for human review, don't hard-fail).
+    if (vendorProfileChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
+    else if (vendorProfileChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
 
     // ─── NULL byte sanitization ──────────────────────────────────────────
     // Vision models occasionally emit NUL (\u0000) bytes — typically when
@@ -1369,6 +1418,24 @@ export async function POST(req: NextRequest) {
       } else {
         duplicateCheckResult = { isDuplicate: false, duplicateCount: 0 };
       }
+    }
+
+    // ─── Vendor profile update (weighted vote; deterministic, no AI) ─────
+    // Registers this extraction against the vendor's learned profile:
+    // matching values reinforce, differing values accumulate as candidates
+    // and can only flip the canonical value after proven consistency (see
+    // src/lib/vendor-profiles.ts). New vendors get a profile automatically.
+    // Best-effort: a missing table (pre-migration) or transient error must
+    // never block parsing.
+    try {
+      await updateVendorProfile(
+        auth.userId,
+        vendorIdentity,
+        invoice.total ?? (typeof invoice.amount === 'number' ? invoice.amount : null),
+        invoice.currency,
+      );
+    } catch {
+      // Vendor profiles are best-effort — never block the parse.
     }
 
     // ---- Approval Workflow ----
