@@ -81,6 +81,7 @@ import {
   Mail,
   Tag,
   Plus,
+  SplitSquareHorizontal,
 } from 'lucide-react';
 import { ConfidenceMeter } from './confidence-meter';
 import { PdfViewer } from './pdf-viewer';
@@ -1672,6 +1673,16 @@ export function InvoicesTab({ invoices, searchQuery }: { invoices: InvoiceRow[];
                   From Email
                 </Badge>
               )}
+              {(inv.customFields as Record<string, unknown> | null)?.splitFrom != null && (
+                <Badge
+                  variant="secondary"
+                  className="bg-amber-500/10 text-amber-600 border-0 text-xs gap-1"
+                  title={`Split from a multi-invoice PDF: ${String((inv.customFields as Record<string, unknown>)?.splitFrom || '')}${(inv.customFields as Record<string, unknown>)?.splitPages ? ` (pages ${String((inv.customFields as Record<string, unknown>)?.splitPages)})` : ''}`}
+                >
+                  <SplitSquareHorizontal className="h-3 w-3" />
+                  Split{(inv.customFields as Record<string, unknown>)?.splitPages && String((inv.customFields as Record<string, unknown>)?.splitPages) !== 'unknown' ? ` · p.${String((inv.customFields as Record<string, unknown>)?.splitPages)}` : ''}
+                </Badge>
+              )}
               {inv.isDuplicate && (
                 <Badge variant="secondary" className="bg-rose-500/10 text-rose-600 dark:text-rose-400 border-0 text-xs gap-1">
                   <Copy className="h-3 w-3" />
@@ -1874,6 +1885,50 @@ export function InvoicesTab({ invoices, searchQuery }: { invoices: InvoiceRow[];
                         <div className="text-muted-foreground sm:col-span-2 truncate" title={subject}>
                           Subject:{' '}
                           <span className="text-foreground font-medium">{subject}</span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+
+          {/* Split Provenance — shown only for invoices extracted from a
+              multi-invoice PDF (invoice splitting) */}
+          {(inv.customFields as Record<string, unknown> | null)?.splitFrom != null && (
+            <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+              <div className="flex items-center gap-2 mb-1.5">
+                <SplitSquareHorizontal className="h-3.5 w-3.5 text-amber-600" />
+                <span className="text-xs font-semibold text-amber-700 dark:text-amber-500">
+                  Split from multi-invoice PDF
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                {(() => {
+                  const cf = inv.customFields as Record<string, unknown> | null;
+                  const from = cf?.splitFrom as string | null;
+                  const pages = cf?.splitPages as string | null;
+                  const index = cf?.splitIndex as number | null;
+                  const total = cf?.splitTotal as number | null;
+                  return (
+                    <>
+                      {from && (
+                        <div className="text-muted-foreground">
+                          Original file:{' '}
+                          <span className="text-foreground font-medium">{from}</span>
+                        </div>
+                      )}
+                      {pages && pages !== 'unknown' && (
+                        <div className="text-muted-foreground">
+                          Pages of this invoice:{' '}
+                          <span className="text-foreground font-medium">{pages}</span>
+                        </div>
+                      )}
+                      {typeof index === 'number' && typeof total === 'number' && (
+                        <div className="text-muted-foreground">
+                          Invoice:{' '}
+                          <span className="text-foreground font-medium">{index} of {total} in the document</span>
                         </div>
                       )}
                     </>
