@@ -57,7 +57,16 @@ export const metadata: Metadata = {
     // Matches the navbar logo: amber rounded square with "OP" in black bold
     // (black has better contrast against amber/yellow than white)
     icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23F59E0B'/><text x='16' y='23' font-family='system-ui,sans-serif' font-size='17' font-weight='bold' fill='%2309090B' text-anchor='middle'>OP</text></svg>",
-    apple: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23F59E0B'/><text x='16' y='23' font-family='system-ui,sans-serif' font-size='17' font-weight='bold' fill='%2309090B' text-anchor='middle'>OP</text></svg>",
+    // Apple touch icon — PNG (180px) for reliable home-screen rendering
+    apple: "/icons/icon-180.png",
+  },
+  // PWA support (manifest at /manifest.webmanifest is auto-linked by Next):
+  // lets iOS render a standalone window without browser chrome when installed
+  // via Share → Add to Home Screen. Fully opt-in for the user.
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "OmniParse",
   },
   openGraph: {
     title: "OmniParse — AI Invoice Parsing",
