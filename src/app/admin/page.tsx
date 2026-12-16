@@ -6,7 +6,7 @@ import {
   Shield, ShieldAlert, ShieldCheck, Snowflake, Trash2, RefreshCw,
   Search, AlertTriangle, Users, FileText, MessageSquare, Mail, Loader2,
   ArrowUpDown, ArrowUp, ArrowDown, History, EyeOff, Eye, Star,
-  Cpu, CheckCircle2, XCircle, Bug, Activity,
+  Cpu, CheckCircle2, XCircle, Bug, Activity, Terminal,
   FlaskConical, BookOpen, DatabaseBackup, Scale, Sparkles,
   Link as LinkIcon, Database, Cloud, CreditCard, Cookie, Github, ExternalLink,
   Plus, X, Save, Globe, EllipsisVertical, Download, Beaker, Map,
@@ -24,6 +24,7 @@ import {
 import { ThemeToggle } from '@/components/theme-toggle';
 import { ModelTesterTab } from '@/components/admin/model-tester-tab';
 import { RoadmapTab } from '@/components/admin/roadmap-tab';
+import { TestConsoleTab } from '@/components/admin/test-console-tab';
 import * as LucideIcons from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -159,7 +160,7 @@ export default function AdminPage() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'high' | 'medium' | 'low' | 'frozen'>('all');
-  const [tab, setTab] = useState<'accounts' | 'hidden' | 'deleted' | 'providers' | 'flags' | 'modelhealth' | 'modeltester' | 'links' | 'roadmap'>('accounts');
+  const [tab, setTab] = useState<'accounts' | 'hidden' | 'deleted' | 'providers' | 'flags' | 'modelhealth' | 'modeltester' | 'links' | 'roadmap' | 'testconsole'>('accounts');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [providersLoading, setProvidersLoading] = useState(false);
@@ -205,7 +206,7 @@ export default function AdminPage() {
     // /api-test). The API Tester link passes ?tab=<current> so "Back to
     // Admin" can return to the same tab instead of the default 'accounts'.
     const tabParam = urlParams.get('tab');
-    if (tabParam && ['accounts', 'hidden', 'deleted', 'providers', 'flags', 'modelhealth', 'modeltester', 'links', 'roadmap'].includes(tabParam)) {
+    if (tabParam && ['accounts', 'hidden', 'deleted', 'providers', 'flags', 'modelhealth', 'modeltester', 'links', 'roadmap', 'testconsole'].includes(tabParam)) {
       setTab(tabParam as typeof tab);
     }
   }, []);
@@ -896,6 +897,10 @@ export default function AdminPage() {
             <button onClick={() => setTab('roadmap')}
               className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${tab === 'roadmap' ? 'border-amber-500 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
               <Map className="h-4 w-4 inline mr-1.5" /> Roadmap
+            </button>
+            <button onClick={() => setTab('testconsole')}
+              className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${tab === 'testconsole' ? 'border-amber-500 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
+              <Terminal className="h-4 w-4 inline mr-1.5" /> Test Console
             </button>
           </div>
 
@@ -1592,6 +1597,11 @@ export default function AdminPage() {
         {/* === LINKS TAB === */}
         {tab === 'roadmap' && (
           <RoadmapTab />
+        )}
+
+        {/* === TEST CONSOLE TAB === */}
+        {tab === 'testconsole' && (
+          <TestConsoleTab secret={secret} />
         )}
 
         {tab === 'links' && (
