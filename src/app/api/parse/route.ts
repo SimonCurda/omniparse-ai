@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Invoice } from '@prisma/client';
 import { db } from '@/lib/db';
 import { getUserFromRequest, hasFeature, PLAN_LIMITS } from '@/lib/auth';
 import { fireWebhook } from '@/lib/webhook';
@@ -27,7 +27,16 @@ import {
 import { analyzeImageForAiArtifacts } from '@/lib/ai-visual-analysis';
 import { geminiVisionCall, geminiChatCall } from '@/lib/gemini';
 import { extractPdfText as extractPdfContent } from '@/lib/pdf-extractor';
-import { buildVlmPrompt } from '@/lib/ai-prompts';
+import { buildVlmPrompt, buildSplitVlmPrompt } from '@/lib/ai-prompts';
+import {
+  analyzePdfPages,
+  detectInvoiceBoundaries,
+  buildPageRangePdf,
+  extractPageListFromSplitInvoice,
+  isPlausibleSplitInvoice,
+  SPLIT_MAX_INVOICES,
+  type PageGroup,
+} from '@/lib/invoice-split';
 
 const ALLOWED_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
 const MAX_SIZE = 10 * 1024 * 1024;
@@ -455,6 +464,749 @@ function extractPdfMetadata(buffer: Buffer): Record<string, unknown> | null {
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Shared post-extraction pipeline (single invoice AND split invoices)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Invoice splitting runs the SAME per-invoice pipeline for every invoice it
+// detects — validation rules, variance checks, identity checksums (IBAN
+// mod-97 / IČO mod-11), vendor-profile verification, duplicate detection,
+// approval rules, custom rules, audit log, webhook. The helpers below were
+// extracted verbatim from the former inline POST code so the single-invoice
+// path and every split invoice get identical treatment — no drift.
+
+type VisionContent = Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
+
+/**
+ * Extract a JSON object from a raw AI response (single-invoice or split schema).
+ *
+ * Handles: markdown fences, reasoning-model thinking-leak prefixes, the
+ * {"vendor": anchor heuristic, first/last brace fallback, markdown residue,
+ * and the prose-salvage last resort (extractFieldsFromProse).
+ * Returns null when nothing usable can be recovered.
+ */
+function extractJsonObjectFromResponse(responseText: string): Record<string, unknown> | null {
+  let cleanResponse = responseText;
+
+  // Strategy 1: Extract from markdown code fences (```json ... ```)
+  const fenceMatch = cleanResponse.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenceMatch) {
+    cleanResponse = fenceMatch[1].trim();
+  }
+
+  // Strategy 2: find the ACTUAL JSON object — the {"vendor anchor, else the
+  // first { ... last } span (also matches the split schema {"invoices": [...]}).
+  if (!fenceMatch) {
+    const jsonStartMatch = cleanResponse.match(/\{\s*"vendor"\s*:/);
+    if (jsonStartMatch && jsonStartMatch.index !== undefined) {
+      const lastBrace = cleanResponse.lastIndexOf('}');
+      if (lastBrace > jsonStartMatch.index) {
+        cleanResponse = cleanResponse.slice(jsonStartMatch.index, lastBrace + 1);
+      }
+    } else {
+      const firstBrace = cleanResponse.indexOf('{');
+      const lastBrace = cleanResponse.lastIndexOf('}');
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        cleanResponse = cleanResponse.slice(firstBrace, lastBrace + 1);
+      }
+    }
+  }
+
+  // Strategy 3: remove common thinking prefixes
+  cleanResponse = cleanResponse.replace(/^[\s\S]*?(?=\{)/, (match) => {
+    const beforeJson = match.trim();
+    if (beforeJson.length < 5) return match;
+    if (/the user wants|I need to|I should|I will|I'll|I'm going to|Let me|The user is/i.test(beforeJson)) {
+      return '';
+    }
+    return match;
+  });
+
+  // Clean up any remaining markdown
+  cleanResponse = cleanResponse.replace(/```json\s*/g, '').replace(/```\s*$/g, '').trim();
+
+  try {
+    return JSON.parse(cleanResponse) as Record<string, unknown>;
+  } catch {
+    const jsonRegex = /\{[\s\S]*\}/;
+    const jsonMatch = responseText.match(jsonRegex);
+    if (jsonMatch) {
+      try {
+        return JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+      } catch {
+        const prose = extractFieldsFromProse(responseText);
+        return Object.keys(prose).length > 0 ? prose : null;
+      }
+    }
+    const prose = extractFieldsFromProse(responseText);
+    return Object.keys(prose).length > 0 ? prose : null;
+  }
+}
+
+/**
+ * Clean one parsed invoice object (from any schema): thinking-leak values,
+ * non-string coercion, European→US number conversion for numeric fields,
+ * missing-total fallbacks (amount+VAT, line items), VAT-rate/amount confusion.
+ * Mutates and returns the same object — same code the route used inline.
+ */
+function cleanParsedInvoice(parsed: Record<string, unknown>): Record<string, unknown> {
+  // ─── Post-parse cleanup: detect and fix thinking-leak field values ──
+  const THINKING_LEAK_PATTERNS = /^(high|low|medium|none|n\/a|not found|unknown|the vendor is|the invoice number is|confidence:?\s)/i;
+  const stringFields = ['vendor', 'invoiceNumber', 'invoiceDate', 'dueDate', 'currency'];
+  for (const field of stringFields) {
+    if (typeof parsed[field] === 'string') {
+      const val = (parsed[field] as string).trim();
+      // Check for thinking leaks
+      if (THINKING_LEAK_PATTERNS.test(val) || val.toLowerCase() === 'high confidence') {
+        console.warn(`[parse] Detected thinking-leak in field "${field}": "${val}" → setting to null`);
+        parsed[field] = null;
+      }
+      // Check for "The vendor is X" pattern → extract X
+      const prefixMatch = val.match(/^the\s+(?:vendor|invoice\s+number|date|currency)\s+is\s+(.+)/i);
+      if (prefixMatch) {
+        parsed[field] = prefixMatch[1].trim();
+      }
+    }
+  }
+
+  // ─── Coerce non-string fields to strings (defensive) ──────────────
+  for (const field of stringFields) {
+    const val = parsed[field];
+    if (val === null || val === undefined) continue;
+    if (typeof val === 'string') continue;
+    if (Array.isArray(val)) {
+      parsed[field] = typeof val[0] === 'string' ? val[0] : String(val[0] ?? '');
+      console.warn(`[parse] Coerced ${field} from array to string: ${JSON.stringify(val)} → ${parsed[field]}`);
+    } else if (typeof val === 'object') {
+      const v = val as Record<string, unknown>;
+      const candidate = v.name ?? v.vendor ?? v.company ?? v.value ?? '';
+      parsed[field] = typeof candidate === 'string' ? candidate : String(candidate ?? '');
+      console.warn(`[parse] Coerced ${field} from object to string: ${JSON.stringify(val)} → ${parsed[field]}`);
+    } else {
+      parsed[field] = String(val);
+      console.warn(`[parse] Coerced ${field} from ${typeof val} to string: ${val} → ${parsed[field]}`);
+    }
+  }
+
+  // ─── Fix European number format in numeric fields ─────────────────
+  const numericFields = ['amount', 'vatAmount', 'total'];
+  for (const field of numericFields) {
+    if (typeof parsed[field] === 'string') {
+      const strVal = parsed[field] as string;
+      let cleaned = strVal;
+
+      // Step 1: Remove currency symbols and labels
+      cleaned = cleaned
+        .replace(/[€$£¥Kč\sczk]/gi, '')
+        .trim();
+
+      // Step 2: Detect format
+      const lastComma = cleaned.lastIndexOf(',');
+      const lastDot = cleaned.lastIndexOf('.');
+
+      if (lastComma > lastDot) {
+        cleaned = cleaned.replace(/\./g, '');
+        cleaned = cleaned.replace(/,/g, '.');
+      } else if (lastDot > lastComma) {
+        cleaned = cleaned.replace(/,/g, '');
+      }
+
+      const num = parseFloat(cleaned);
+      if (!isNaN(num)) {
+        parsed[field] = num;
+        console.warn(`[parse] Converted field "${field}" from string "${strVal}" to number ${num} (cleaned: ${cleaned})`);
+      } else {
+        console.warn(`[parse] Could not parse number from "${strVal}" (cleaned: ${cleaned})`);
+      }
+    }
+  }
+
+  // ─── Fallback: compute total from amount + VAT if total is missing ──
+  if (typeof parsed.total !== 'number' || parsed.total === null) {
+    const amt = typeof parsed.amount === 'number' ? parsed.amount : null;
+    const vat = typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null;
+    if (amt !== null && vat !== null) {
+      const computedTotal = Math.round((amt + vat) * 100) / 100;
+      parsed.total = computedTotal;
+      console.warn(`[parse] Total was missing — computed from amount(${amt}) + vat(${vat}) = ${computedTotal}`);
+    } else if (amt !== null && vat === null) {
+      parsed.total = amt;
+      console.warn(`[parse] Total was missing — using amount(${amt}) as total (no VAT extracted)`);
+    }
+  }
+
+  // ─── Fallback: compute total from line items if still missing ──────
+  if (typeof parsed.total !== 'number' || parsed.total === null) {
+    if (Array.isArray(parsed.lineItems) && parsed.lineItems.length > 0) {
+      const lineTotal = (parsed.lineItems as Array<Record<string, unknown>>).reduce((sum: number, item: Record<string, unknown>) => {
+        const qty = typeof item.quantity === 'number' ? item.quantity : 1;
+        const price = typeof item.unitPrice === 'number' ? item.unitPrice : 0;
+        return sum + (qty * price);
+      }, 0);
+      if (lineTotal > 0) {
+        parsed.total = Math.round(lineTotal * 100) / 100;
+        console.warn(`[parse] Total was missing — computed from ${parsed.lineItems.length} line items = ${parsed.total}`);
+      }
+    }
+  }
+
+  // ─── Detect VAT rate mistaken for VAT amount ───────────────────────
+  if (typeof parsed.vatAmount === 'number' && typeof parsed.total === 'number' && parsed.total > 0) {
+    const vat = parsed.vatAmount as number;
+    const total = parsed.total as number;
+    if (vat > 0 && vat <= 100 && vat < total * 0.01) {
+      const possibleRates = [21, 20, 19, 15, 10, 25, 12, 5, 0];
+      for (const rate of possibleRates) {
+        if (Math.abs(vat - rate) < 0.5) {
+          const calculatedVat = Math.round(total * rate / (100 + rate) * 100) / 100;
+          console.warn(`[parse] VAT ${vat} looks like rate ${rate}%, not amount. Recalculated VAT amount: ${calculatedVat} (from total ${total})`);
+          parsed.vatAmount = calculatedVat;
+          parsed.amount = Math.round((total - calculatedVat) * 100) / 100;
+          break;
+        }
+      }
+    }
+  }
+
+  return parsed;
+}
+
+/** Overall confidence from a parsed invoice (parsed.confidence, else the
+ *  fieldConfidence average, else the historical 0.8 default). */
+function computeOverallConfidence(parsed: Record<string, unknown>): number {
+  const fieldConfidence = parsed.fieldConfidence as Record<string, number> | undefined;
+  return typeof parsed.confidence === 'number'
+    ? Math.min(1, Math.max(0, parsed.confidence as number))
+    : (fieldConfidence
+      ? Object.values(fieldConfidence).reduce((a, b) => a + b, 0) / Object.values(fieldConfidence).length
+      : 0.8);
+}
+
+/** Per-invoice filename for a split: "batch.pdf" → "batch [p.2-3].pdf". */
+function makeSplitFileName(original: string, start: number, end: number): string {
+  const extMatch = original.match(/\.pdf$/i);
+  const base = extMatch ? original.slice(0, original.length - extMatch[0].length) : original;
+  const ext = extMatch ? extMatch[0].toLowerCase() : '.pdf';
+  const range = start === end ? `p.${start}` : `p.${start}-${end}`;
+  return `${base} [${range}]${ext}`;
+}
+
+/** Context shared by every invoice processed in one request (single or split). */
+interface InvoiceProcessContext {
+  authUserId: string;
+  user: { plan: string };
+  userSettings: UserSettings;
+  enabledCustomFields: Array<{ name: string }>;
+  fileMimeType: string;
+  fileMetadata: Record<string, unknown> | ImageMetadata | null;
+  /** Original image base64 — only set for image uploads (visual AI artifact check). */
+  imageBase64ForVisualCheck: string | null;
+  emailSource: boolean;
+  emailFromAddress: string | null;
+  emailFromName: string | null;
+  emailSubject: string | null;
+  emailDate: string | null;
+  pendingReviewId: string | null;
+  addDebugLog: (step: string, data: unknown) => void;
+}
+
+interface InvoiceProcessOptions {
+  parsed: Record<string, unknown>;
+  overallConfidence: number;
+  fileName: string;
+  fileDataBase64: string;
+  processingTime: number;
+  splitMeta: { from: string; pages: string; index: number; total: number } | null;
+}
+
+interface InvoiceProcessResult {
+  invoice: Invoice;
+  duplicateCheckResult: { isDuplicate: boolean; duplicateCount: number } | null;
+  approvalCheckResult: { approvalStatus: string; matchedRuleId: string | null } | null;
+  tamperingCheck: TamperingCheck;
+}
+
+/**
+ * Run the full per-invoice pipeline for ONE cleaned extraction: validation
+ * rules → variance checks → normalization → tampering → identity checksums →
+ * vendor-profile check → save → duplicate detection → vendor-profile update →
+ * approval workflow → custom rules → audit log → webhook.
+ *
+ * Also increments the monthly parse counter per SAVED invoice — a split PDF
+ * with N invoices consumes N parses, which is the fair accounting model
+ * (each invoice is a real parse of real data).
+ */
+async function processAndSaveInvoice(
+  ctx: InvoiceProcessContext,
+  opts: InvoiceProcessOptions,
+): Promise<InvoiceProcessResult> {
+  const { parsed, overallConfidence } = opts;
+
+  // ---- Validation Rules Engine ----
+  const validationResults = runValidationRules(
+    {
+      vendor: parsed.vendor as string | null,
+      invoiceNumber: parsed.invoiceNumber as string | null,
+      invoiceDate: parsed.invoiceDate as string | null,
+      dueDate: parsed.dueDate as string | null,
+      amount: typeof parsed.amount === 'number' ? parsed.amount : null,
+      vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
+      total: typeof parsed.total === 'number' ? parsed.total : null,
+      lineItems: Array.isArray(parsed.lineItems) ? parsed.lineItems as Array<{ description?: string; quantity?: number; unitPrice?: number }> : null,
+    },
+    ctx.userSettings.validationRules,
+  );
+
+  // ---- Variance Tolerance Checking ----
+  const varianceChecks = runVarianceChecks(
+    {
+      amount: typeof parsed.amount === 'number' ? parsed.amount : null,
+      total: typeof parsed.total === 'number' ? parsed.total : null,
+      vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
+      lineItems: Array.isArray(parsed.lineItems) ? parsed.lineItems as Array<{ quantity?: number; unitPrice?: number; unitTotal?: number }> : null,
+    },
+    ctx.userSettings.varianceThresholds,
+  );
+
+  // ---- Automatic Data Normalization ----
+  const normalized = normalizeInvoiceData({
+    vendor: parsed.vendor as string | null,
+    invoiceDate: parsed.invoiceDate as string | null,
+    dueDate: parsed.dueDate as string | null,
+    amount: typeof parsed.amount === 'number' ? parsed.amount : null,
+    total: typeof parsed.total === 'number' ? parsed.total : null,
+    currency: parsed.currency as string | null,
+  });
+
+  // ---- Metadata Tampering Detection (PDF + Image EXIF + AI patterns) ----
+  const metadataTamperingCheck = checkTampering(ctx.fileMetadata, ctx.fileMimeType, {
+    invoiceDate: parsed.invoiceDate as string | null,
+    vendor: parsed.vendor as string | null,
+  });
+
+  // ---- AI Visual Artifact Detection (VLM-based, for image files only) ----
+  let visualAiCheck: TamperingCheck | null = null;
+  if (ctx.fileMimeType.startsWith('image/') && ctx.imageBase64ForVisualCheck) {
+    visualAiCheck = await analyzeImageForAiArtifacts(ctx.imageBase64ForVisualCheck, ctx.fileMimeType);
+  }
+
+  let tamperingCheck = metadataTamperingCheck;
+  if (visualAiCheck) {
+    const mergedChecks = [...metadataTamperingCheck.checks, ...visualAiCheck.checks];
+    tamperingCheck = {
+      isSuspicious: metadataTamperingCheck.isSuspicious || visualAiCheck.isSuspicious,
+      checks: mergedChecks,
+    };
+  }
+
+  // Extract custom field values if present
+  const customFieldValues: Record<string, unknown> = {};
+  if (ctx.enabledCustomFields.length > 0) {
+    for (const cf of ctx.enabledCustomFields) {
+      if (parsed[cf.name] !== undefined) {
+        customFieldValues[cf.name] = parsed[cf.name];
+      }
+    }
+  }
+
+  // Stamp email provenance onto customFields
+  if (ctx.emailSource) {
+    customFieldValues.source = 'email';
+    if (ctx.emailFromAddress) customFieldValues.emailFromAddress = ctx.emailFromAddress;
+    if (ctx.emailFromName) customFieldValues.emailFromName = ctx.emailFromName;
+    if (ctx.emailSubject) customFieldValues.emailSubject = ctx.emailSubject;
+    if (ctx.emailDate) customFieldValues.emailDate = ctx.emailDate;
+    if (ctx.pendingReviewId) customFieldValues.pendingReviewId = ctx.pendingReviewId;
+  }
+
+  // Stamp split provenance (invoice-splitting) onto customFields
+  if (opts.splitMeta) {
+    customFieldValues.splitFrom = opts.splitMeta.from;
+    customFieldValues.splitPages = opts.splitMeta.pages;
+    customFieldValues.splitIndex = opts.splitMeta.index;
+    customFieldValues.splitTotal = opts.splitMeta.total;
+  }
+
+  // ─── Deterministic identity verification (IBAN / IČO) ───────────────
+  const identityFields = extractIdentityFields({
+    customFields: customFieldValues,
+    rawExtraction: parsed as Record<string, unknown>,
+  });
+  const identityChecks = verifyIdentityFields(identityFields);
+
+  // ─── Vendor profile check (deterministic, no AI) ────────────────────
+  const pickStrField = (keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = (parsed as Record<string, unknown>)[k];
+      if (typeof v === 'string' && v.trim()) return v;
+    }
+    return null;
+  };
+  const vendorIdentity: VendorIdentity = {
+    vendorName: (parsed.vendor as string) || null,
+    vatId: identityFields.vatId,
+    iban: identityFields.iban,
+    ico: identityFields.ico,
+    email: pickStrField(['email', 'emailAddress']),
+    phone: pickStrField(['phone', 'phone_number', 'telephone']),
+    address: pickStrField(['address', 'vendorAddress']),
+  };
+  let vendorProfileChecks: import('@/lib/invoice-engine').ValidationRuleResult[] = [];
+  try {
+    if (vendorIdentity.vendorName) {
+      const profile = await findVendorProfile(ctx.authUserId, vendorIdentity);
+      if (profile) {
+        vendorProfileChecks = checkVendorProfile(
+          profile,
+          vendorIdentity,
+          typeof parsed.total === 'number' ? parsed.total : (typeof parsed.amount === 'number' ? parsed.amount : null),
+          (parsed.currency as string) || null,
+        );
+      }
+    }
+  } catch {
+    // Vendor profiles are best-effort — never block the parse.
+  }
+
+  // Combine validation + variance into full results
+  const fullValidationResults = {
+    ...validationResults,
+    rules: [...validationResults.rules, ...identityChecks, ...vendorProfileChecks],
+    varianceChecks,
+    tamperingCheck,
+  };
+
+  // Determine overall validation status
+  let validationStatus = validationResults.status;
+  if (varianceChecks.some((v) => v.status === 'reject')) validationStatus = 'fail';
+  else if (varianceChecks.some((v) => v.status === 'warn') && validationStatus === 'pass') validationStatus = 'warning';
+  if (tamperingCheck.isSuspicious) validationStatus = 'fail';
+  if (identityChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
+  else if (identityChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
+  if (vendorProfileChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
+  else if (vendorProfileChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
+
+  // ─── NULL byte sanitization ──────────────────────────────────────────
+  const sanitizedParsed = stripNullBytes(parsed) as Record<string, unknown>;
+  const sanitizedVendor = (sanitizedParsed.vendor as string) || null;
+  const sanitizedInvNumber = (sanitizedParsed.invoiceNumber as string) || null;
+  const sanitizedInvDate = (sanitizedParsed.invoiceDate as string) || null;
+  const sanitizedDueDate = (sanitizedParsed.dueDate as string) || null;
+  const sanitizedCurrency = (sanitizedParsed.currency as string) || 'USD';
+  const fieldConfidence = parsed.fieldConfidence as Record<string, number> | undefined;
+  const sanitizedFieldConfidence = fieldConfidence ? stripNullBytes(fieldConfidence) : fieldConfidence;
+  const sanitizedRawExtraction = stripNullBytes(parsed);
+  const sanitizedLineItems = parsed.lineItems ? stripNullBytes(parsed.lineItems) : parsed.lineItems;
+  const sanitizedValidationResults = stripNullBytes(fullValidationResults);
+  const sanitizedCustomFieldValues = Object.keys(customFieldValues).length > 0 ? stripNullBytes(customFieldValues) as Record<string, unknown> : customFieldValues;
+  const sanitizedNormalized = stripNullBytes(normalized) as { vendor?: string; invDate?: string; dueDate?: string; amount?: number | null; total?: number | null; currency?: string };
+  const sanitizedFileMetadata = ctx.fileMetadata ? stripNullBytes(ctx.fileMetadata) : ctx.fileMetadata;
+
+  ctx.addDebugLog('ai_response_parsed', {
+    vendor: sanitizedVendor,
+    invNumber: sanitizedInvNumber,
+    invDate: sanitizedInvDate,
+    total: sanitizedParsed.total,
+    confidence: overallConfidence,
+  });
+
+  // Save to database
+  const invoice = await db.invoice.create({
+    data: {
+      userId: ctx.authUserId,
+      filename: opts.fileName,
+      vendor: sanitizedVendor,
+      invNumber: sanitizedInvNumber,
+      invDate: sanitizedInvDate,
+      dueDate: sanitizedDueDate,
+      amount: typeof sanitizedParsed.amount === 'number' ? sanitizedParsed.amount : null,
+      vatAmount: typeof sanitizedParsed.vatAmount === 'number' ? sanitizedParsed.vatAmount : null,
+      total: typeof sanitizedParsed.total === 'number' ? sanitizedParsed.total : null,
+      currency: sanitizedCurrency,
+      status: validationStatus === 'fail' ? 'review' : validationStatus === 'warning' ? 'review' : overallConfidence >= 0.85 ? 'done' : 'review',
+      confidence: overallConfidence,
+      fieldConfidence: sanitizedFieldConfidence ? JSON.parse(JSON.stringify(sanitizedFieldConfidence)) : Prisma.JsonNull,
+      rawExtraction: JSON.parse(JSON.stringify(sanitizedRawExtraction)),
+      lineItems: Array.isArray(sanitizedLineItems) ? JSON.parse(JSON.stringify(sanitizedLineItems)) : Prisma.JsonNull,
+      validationResults: JSON.parse(JSON.stringify(sanitizedValidationResults)),
+      validationStatus,
+      normalizedVendor: sanitizedNormalized.vendor || null,
+      normalizedInvDate: sanitizedNormalized.invDate || null,
+      normalizedDueDate: sanitizedNormalized.dueDate || null,
+      normalizedAmount: sanitizedNormalized.amount,
+      normalizedTotal: sanitizedNormalized.total,
+      normalizedCurrency: sanitizedNormalized.currency,
+      pdfMetadata: sanitizedFileMetadata ? JSON.parse(JSON.stringify(sanitizedFileMetadata)) : Prisma.JsonNull,
+      processingTime: Math.round(opts.processingTime * 100) / 100,
+      customFields: Object.keys(sanitizedCustomFieldValues).length > 0 ? JSON.parse(JSON.stringify(sanitizedCustomFieldValues)) : Prisma.JsonNull,
+      fileData: opts.fileDataBase64,
+      fileType: ctx.fileMimeType,
+      fileDataExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    },
+  });
+
+  // ─── Increment the hard monthly parse counter (per saved invoice) ───
+  await incrementMonthlyParseCount(ctx.authUserId);
+
+  // ---- Duplicate Detection ----
+  let duplicateCheckResult: { isDuplicate: boolean; duplicateCount: number } | null = null;
+  if (hasFeature(ctx.user.plan, 'duplicate_detection') && invoice.vendor && invoice.total !== null && invoice.invDate) {
+    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+    const duplicates = await db.invoice.findMany({
+      where: {
+        userId: ctx.authUserId,
+        id: { not: invoice.id },
+        vendor: invoice.vendor,
+        total: invoice.total,
+        invDate: invoice.invDate,
+        createdAt: { gte: new Date(ninetyDaysAgo) },
+      },
+      take: 5,
+    });
+    if (duplicates.length > 0) {
+      await db.invoice.update({ where: { id: invoice.id }, data: { isDuplicate: true } });
+      await db.auditLog.create({
+        data: {
+          userId: ctx.authUserId,
+          invoiceId: invoice.id,
+          action: 'uploaded',
+          details: { filename: opts.fileName, confidence: overallConfidence, flaggedAsDuplicate: true, duplicateCount: duplicates.length },
+        },
+      });
+      duplicateCheckResult = { isDuplicate: true, duplicateCount: duplicates.length };
+    } else {
+      duplicateCheckResult = { isDuplicate: false, duplicateCount: 0 };
+    }
+  }
+
+  // ─── Vendor profile update (weighted vote; deterministic, no AI) ─────
+  try {
+    await updateVendorProfile(
+      ctx.authUserId,
+      vendorIdentity,
+      invoice.total ?? (typeof invoice.amount === 'number' ? invoice.amount : null),
+      invoice.currency,
+    );
+  } catch {
+    // Vendor profiles are best-effort — never block the parse.
+  }
+
+  // ---- Approval Workflow ----
+  let approvalCheckResult: { approvalStatus: string; matchedRuleId: string | null } | null = null;
+  if (hasFeature(ctx.user.plan, 'approval_workflows')) {
+    const rules = await db.approvalRule.findMany({
+      where: { userId: ctx.authUserId, active: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const total = invoice.total ?? 0;
+
+    const matching = rules.filter((rule) => {
+      const min = rule.minAmount ?? -Infinity;
+      const max = rule.maxAmount ?? Infinity;
+      const amountMatch = total >= min && total <= max;
+      const currencyMatch = !rule.currency ||
+        (invoice.currency?.toUpperCase() === rule.currency.toUpperCase());
+      const vendorMatch = !rule.vendor ||
+        (invoice.vendor && invoice.vendor.toLowerCase().includes(rule.vendor.toLowerCase()));
+      return amountMatch && currencyMatch && vendorMatch;
+    });
+
+    let approvalStatus = 'none';
+    let matchedRuleId: string | null = null;
+    const blockRule = matching.find((r) => r.action === 'block');
+    const flagRule = matching.find((r) => r.action === 'flag_for_review');
+    const autoRule = matching.find((r) => r.action === 'auto_approve');
+    if (blockRule) {
+      approvalStatus = 'blocked';
+      matchedRuleId = blockRule.id;
+    } else if (flagRule) {
+      approvalStatus = 'pending_review';
+      matchedRuleId = flagRule.id;
+    } else if (autoRule) {
+      approvalStatus = 'auto_approved';
+      matchedRuleId = autoRule.id;
+    }
+
+    if (approvalStatus !== 'none') {
+      const updateData: Record<string, unknown> = { approvalStatus, approvalRuleId: matchedRuleId };
+      if (approvalStatus === 'auto_approved') {
+        const existingCustomFields = (invoice.customFields as Record<string, unknown> | null) ?? {};
+        updateData.customFields = {
+          ...existingCustomFields,
+          reviewed: true,
+          reviewedAt: new Date().toISOString(),
+          autoApproved: true,
+        };
+        if (!invoice.lifecycleStatus || invoice.lifecycleStatus === '' || invoice.lifecycleStatus === 'pending') {
+          updateData.lifecycleStatus = 'approved';
+        }
+      }
+      await db.invoice.update({ where: { id: invoice.id }, data: updateData });
+    }
+    approvalCheckResult = { approvalStatus, matchedRuleId };
+  }
+
+  // ---- Custom Validation Rules (Pro+ user-defined IF/THEN rules) ────────
+  let customRuleResults: Array<{ ruleId: string; ruleName: string; action: string; matchedConditions: string[] }> = [];
+  if (hasFeature(ctx.user.plan, 'custom_validation_rules')) {
+    const customRules = await db.customRule.findMany({
+      where: { userId: ctx.authUserId, active: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (customRules.length > 0) {
+      const customMatches = evaluateCustomRules(
+        customRules.map((r) => ({
+          id: r.id,
+          name: r.name,
+          conditionJson: r.conditionJson,
+          action: r.action,
+        })),
+        {
+          vendor: sanitizedVendor,
+          invNumber: sanitizedInvNumber,
+          invDate: sanitizedInvDate,
+          dueDate: sanitizedDueDate,
+          amount: typeof sanitizedParsed.amount === 'number' ? sanitizedParsed.amount : null,
+          vatAmount: typeof sanitizedParsed.vatAmount === 'number' ? sanitizedParsed.vatAmount : null,
+          total: typeof sanitizedParsed.total === 'number' ? sanitizedParsed.total : null,
+          currency: sanitizedCurrency,
+        },
+      );
+
+      if (customMatches.length > 0) {
+        customRuleResults = customMatches;
+
+        const newRuleResults = customMatches.map((m) => {
+          const severity: 'warning' | 'error' = m.action === 'flag_as_warning' ? 'warning' : 'error';
+          return {
+            rule: `custom:${m.ruleName}`,
+            severity,
+            message: `Custom rule "${m.ruleName}" matched: ${m.matchedConditions.join('; ')}.${m.action === 'block' ? ' This invoice is BLOCKED from approval.' : ''}`,
+            field: 'custom',
+          };
+        });
+
+        const existingResults = (invoice.validationResults as { rules?: Array<{ rule: string; severity: string; message: string; field?: string }> } | null) ?? { rules: [] };
+        const mergedRules = [...(existingResults.rules || []), ...newRuleResults];
+
+        let newValidationStatus = validationStatus;
+        if (newRuleResults.some((r) => r.severity === 'error')) {
+          newValidationStatus = 'fail';
+        } else if (newRuleResults.some((r) => r.severity === 'warning') && newValidationStatus === 'pass') {
+          newValidationStatus = 'warning';
+        }
+
+        const blockMatch = customMatches.find((m) => m.action === 'block');
+        const updateData: Record<string, unknown> = {
+          validationResults: { ...existingResults, rules: mergedRules },
+          validationStatus: newValidationStatus,
+          status: newValidationStatus === 'fail' ? 'review' : newValidationStatus === 'warning' ? 'review' : (invoice.status || 'review'),
+        };
+        if (blockMatch) {
+          updateData.approvalStatus = 'blocked';
+          updateData.approvalRuleId = blockMatch.ruleId;
+          if (approvalCheckResult) {
+            approvalCheckResult.approvalStatus = 'blocked';
+            approvalCheckResult.matchedRuleId = blockMatch.ruleId;
+          } else {
+            approvalCheckResult = { approvalStatus: 'blocked', matchedRuleId: blockMatch.ruleId };
+          }
+        }
+
+        await db.invoice.update({ where: { id: invoice.id }, data: updateData });
+
+        await db.auditLog.create({
+          data: {
+            userId: ctx.authUserId,
+            invoiceId: invoice.id,
+            action: 'custom_rule_matched',
+            details: {
+              matches: customMatches.map((m) => ({
+                ruleId: m.ruleId,
+                ruleName: m.ruleName,
+                action: m.action,
+                matchedConditions: m.matchedConditions,
+              })),
+            },
+          },
+        });
+      }
+    }
+  }
+
+  // ---- Audit Log (always) ----
+  if (!duplicateCheckResult?.isDuplicate) {
+    await db.auditLog.create({
+      data: {
+        userId: ctx.authUserId,
+        invoiceId: invoice.id,
+        action: 'uploaded',
+        details: { filename: opts.fileName, confidence: overallConfidence },
+      },
+    });
+  }
+
+  // Fire webhook: invoice.parsed
+  fireWebhook(ctx.authUserId, 'invoice.parsed', {
+    invoiceId: invoice.id,
+    vendor: invoice.vendor,
+    total: invoice.total,
+    currency: invoice.currency,
+    status: invoice.status,
+    approvalStatus: approvalCheckResult?.approvalStatus ?? 'none',
+    lifecycleStatus: invoice.lifecycleStatus,
+    confidence: invoice.confidence,
+    filename: invoice.filename,
+  }).catch(() => {});
+
+  return { invoice, duplicateCheckResult, approvalCheckResult, tamperingCheck };
+}
+
+/** Build the per-invoice API response object (identical shape for single and
+ *  split invoices — split consumers get an array of these). */
+function buildInvoiceResponse(
+  invoice: Invoice,
+  duplicateCheckResult: { isDuplicate: boolean; duplicateCount: number } | null,
+  approvalCheckResult: { approvalStatus: string; matchedRuleId: string | null } | null,
+  tamperingCheck: TamperingCheck,
+) {
+  return {
+    id: invoice.id,
+    filename: invoice.filename,
+    vendor: invoice.vendor,
+    invoiceNumber: invoice.invNumber,
+    invoiceDate: invoice.invDate,
+    dueDate: invoice.dueDate,
+    amount: invoice.amount,
+    vatAmount: invoice.vatAmount,
+    total: invoice.total,
+    currency: invoice.currency,
+    status: invoice.status,
+    confidence: invoice.confidence,
+    fieldConfidence: invoice.fieldConfidence,
+    lineItems: invoice.lineItems,
+    createdAt: invoice.createdAt,
+    validationResults: invoice.validationResults,
+    validationStatus: invoice.validationStatus,
+    normalizedData: {
+      vendor: invoice.normalizedVendor,
+      invDate: invoice.normalizedInvDate,
+      dueDate: invoice.normalizedDueDate,
+      amount: invoice.normalizedAmount,
+      total: invoice.normalizedTotal,
+      currency: invoice.normalizedCurrency,
+    },
+    tamperingCheck,
+    processingTime: invoice.processingTime,
+    customFields: invoice.customFields,
+    isDuplicate: duplicateCheckResult?.isDuplicate ?? invoice.isDuplicate,
+    approvalStatus: approvalCheckResult?.approvalStatus ?? invoice.approvalStatus,
+    duplicateCheck: duplicateCheckResult,
+    approvalCheck: approvalCheckResult,
+  };
+}
+
 export async function POST(req: NextRequest) {
   const startTime = Date.now();
 
@@ -647,12 +1399,398 @@ export async function POST(req: NextRequest) {
       fileMetadata = await extractImageMetadata(buffer, file.type);
     }
 
+    // ═══════════════════════════════════════════════════════════════════
+    // Invoice splitting — multi-invoice PDF detection
+    // ═══════════════════════════════════════════════════════════════════
+    // One uploaded PDF may contain SEVERAL separate invoices (batch scans,
+    // accountant bundles, scan-to-email jobs). Without splitting, the whole
+    // document is parsed as ONE invoice and the model either extracts the
+    // first invoice or blends fields across invoices.
+    //
+    // Two split strategies, deterministic-first:
+    //   S1 (text PDFs):  per-page text analysis → conservative boundary
+    //                    detection → zero AI calls for the boundaries, one
+    //                    extraction call per detected invoice.
+    //   S2 (scans):       no text layer → ONE vision call with all page
+    //                    images in page order; the model detects the
+    //                    boundaries and returns {"invoices": [...]}.
+    //
+    // Both paths run every detected invoice through the SAME per-invoice
+    // pipeline (validation, identity checksums, vendor profiles, duplicates,
+    // approvals) and consume one parse per SAVED invoice.
+    // Everything below is best-effort: on any failure we fall through to the
+    // legacy single-invoice extraction unchanged.
+    if (file.type === 'application/pdf') {
+      const analysis = await analyzePdfPages(buffer);
+      addDebugLog('split_page_analysis', {
+        pageCount: analysis.pageCount,
+        hasTextLayer: analysis.hasTextLayer,
+        perPageTextLength: analysis.pages.map((p) => p.text.length),
+      });
+
+      const remainingParses = parseLimit.limit - parseLimit.count;
+
+      // Shared per-invoice context for every invoice in this request
+      const invoiceCtx: InvoiceProcessContext = {
+        authUserId: auth.userId,
+        user: { plan: user.plan },
+        userSettings,
+        enabledCustomFields: customFields,
+        fileMimeType: file.type,
+        fileMetadata,
+        imageBase64ForVisualCheck: null, // PDFs never run the image visual-AI check
+        emailSource,
+        emailFromAddress,
+        emailFromName,
+        emailSubject,
+        emailDate,
+        pendingReviewId,
+        addDebugLog,
+      };
+
+      // ── S1: text-based multi-invoice PDF — deterministic boundaries ──
+      if (analysis.hasTextLayer) {
+        const groups = detectInvoiceBoundaries(analysis.pages.map((p) => p.text));
+        addDebugLog('split_boundary_detection', {
+          mode: 'text',
+          groups: groups.map((g) => `${g.start}-${g.end}`),
+        });
+
+        if (groups.length > 1) {
+          if (remainingParses < groups.length) {
+            return NextResponse.json(
+              {
+                error: `This PDF contains ${groups.length} separate invoices, but you only have ${remainingParses} parse${remainingParses === 1 ? '' : 's'} left this month (limit ${parseLimit.limit}). Each invoice in a multi-invoice PDF consumes one parse. Upgrade your plan or wait for the 1st of next month.`,
+                code: 'SPLIT_LIMIT_EXCEEDED',
+                detectedInvoices: groups.length,
+                remaining: remainingParses,
+                limit: parseLimit.limit,
+              },
+              { status: 422 },
+            );
+          }
+
+          console.warn(`[parse] Splitting text PDF into ${groups.length} invoices: ${groups.map((g) => `p.${g.start}-${g.end}`).join(', ')}`);
+          const splitInvoices: ReturnType<typeof buildInvoiceResponse>[] = [];
+          const splitErrors: string[] = [];
+
+          for (let g = 0; g < groups.length; g++) {
+            const group = groups[g];
+            const groupLabel = group.start === group.end ? `page ${group.start}` : `pages ${group.start}-${group.end}`;
+            const groupStart = Date.now();
+            try {
+              const groupText = analysis.pages
+                .slice(group.start - 1, group.end)
+                .map((p) => p.text)
+                .join('\n--- Page Break ---\n');
+              const normalizedText = groupText
+                .replace(/(\d)\s(\d{3}),(\d{2})/g, '$1$2.$3')
+                .replace(/(\d)\.(\d{3}),(\d{2})/g, '$1$2.$3')
+                .replace(/(\d),(\d{2})\b/g, '$1.$2');
+              const textPrompt = VLM_PROMPT + '\n\n--- EXTRACTED PDF TEXT ---\n' + normalizedText;
+              addDebugLog(`split_invoice_${g + 1}_start`, { pages: groupLabel, textLength: normalizedText.length });
+
+              let groupResponseText: string;
+              try {
+                groupResponseText = await geminiChatCall(
+                  'You are an invoice parser. Extract all fields and return ONLY valid JSON.',
+                  [{ role: 'user', content: textPrompt }],
+                );
+              } catch (textErr) {
+                addDebugLog(`split_invoice_${g + 1}_text_failed`, { error: textErr instanceof Error ? textErr.message : String(textErr) });
+                const visionTextContent: VisionContent = [
+                  { type: 'text', text: VLM_PROMPT },
+                  { type: 'text', text: '--- EXTRACTED PDF TEXT ---\n' + normalizedText },
+                ];
+                groupResponseText = await geminiVisionCall([{ role: 'user', content: visionTextContent }]);
+              }
+              addDebugLog(`split_invoice_${g + 1}_extracted`, { responsePreview: groupResponseText.slice(0, 300) });
+
+              let groupParsed = extractJsonObjectFromResponse(groupResponseText);
+              if (!groupParsed) throw new Error('AI response could not be parsed as valid JSON');
+              groupParsed = cleanParsedInvoice(groupParsed);
+              const groupConfidence = computeOverallConfidence(groupParsed);
+
+              // All-primary-nulls guard: boundary detection came from real
+              // text, so a completely empty extraction is an AI glitch on
+              // this call — report it, don't save a junk row.
+              if (groupParsed.vendor == null && groupParsed.invoiceNumber == null && groupParsed.total == null && groupParsed.amount == null) {
+                throw new Error('AI returned no usable data for this invoice');
+              }
+
+              // Per-invoice fileData: sub-PDF with only this invoice's pages
+              const subPdf = await buildPageRangePdf(buffer, group.start, group.end);
+              const invoiceFileData = (subPdf ?? buffer).toString('base64');
+              const invoiceFileName = makeSplitFileName(sanitizedName, group.start, group.end);
+
+              const r = await processAndSaveInvoice(invoiceCtx, {
+                parsed: groupParsed,
+                overallConfidence: groupConfidence,
+                fileName: invoiceFileName,
+                fileDataBase64: invoiceFileData,
+                processingTime: (Date.now() - groupStart) / 1000,
+                splitMeta: {
+                  from: sanitizedName,
+                  pages: group.start === group.end ? `${group.start}` : `${group.start}-${group.end}`,
+                  index: g + 1,
+                  total: groups.length,
+                },
+              });
+              splitInvoices.push(buildInvoiceResponse(r.invoice, r.duplicateCheckResult, r.approvalCheckResult, r.tamperingCheck));
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              addDebugLog(`split_invoice_${g + 1}_failed`, { error: msg });
+              // First invoice hard-failed — most likely a provider outage;
+              // rethrow so the catch block saves the whole file as
+              // pending_retry for the background reaper.
+              if (g === 0) throw err;
+              splitErrors.push(`Invoice ${g + 1} (${groupLabel}): ${msg}`);
+            }
+          }
+
+          if (splitInvoices.length === 0) {
+            throw new Error(splitErrors[0] || 'All invoices in this PDF failed to parse');
+          }
+
+          addDebugLog('split_complete', { saved: splitInvoices.length, errors: splitErrors.length });
+
+          // Persist the debug trace (success path) before returning
+          if (debugEnabled && debugAuthUserId && debugLogs.length > 0) {
+            try {
+              await db.parseDebugLog.create({
+                data: {
+                  userId: debugAuthUserId,
+                  filename: debugFileName ?? undefined,
+                  fileType: debugFileType ?? undefined,
+                  logs: JSON.parse(JSON.stringify(debugLogs)),
+                  success: true,
+                },
+              });
+              _debugLogSaved = true;
+            } catch (logErr) {
+              console.warn('[parse-debug] Failed to save split debug log:', logErr instanceof Error ? logErr.message : String(logErr));
+            }
+          }
+
+          return NextResponse.json({
+            split: true,
+            splitCount: splitInvoices.length,
+            filename: sanitizedName,
+            invoices: splitInvoices,
+            errors: splitErrors,
+          });
+        }
+      }
+      // ── S2: scanned multi-page PDF — AI-assisted boundaries ──────────
+      else if (analysis.pageCount > 1) {
+        const SPLIT_VLM_PROMPT = buildSplitVlmPrompt(customFieldPrompt, analysis.pageCount);
+        const MAX_SPLIT_RENDER_PAGES = 6;
+        const scanStart = Date.now();
+
+        // Page-ordered images when the page count fits; otherwise the raw
+        // PDF (Gemini renders all pages server-side, in order).
+        let splitVisionContent: VisionContent;
+        if (analysis.pageCount <= MAX_SPLIT_RENDER_PAGES) {
+          const { renderPdfPagesToPng } = await import('@/lib/pdf-to-image');
+          const pageImages = await renderPdfPagesToPng(buffer, analysis.pageCount, 1568);
+          if (pageImages.length === analysis.pageCount) {
+            splitVisionContent = [
+              { type: 'text', text: SPLIT_VLM_PROMPT },
+              ...pageImages.map((png) => ({
+                type: 'image_url' as const,
+                image_url: { url: `data:image/png;base64,${png.toString('base64')}` },
+              })),
+            ];
+          } else {
+            addDebugLog('split_scan_render_incomplete', { rendered: pageImages.length, expected: analysis.pageCount });
+            splitVisionContent = [
+              { type: 'text', text: SPLIT_VLM_PROMPT },
+              { type: 'image_url', image_url: { url: `data:application/pdf;base64,${buffer.toString('base64')}` } },
+            ];
+          }
+        } else {
+          splitVisionContent = [
+            { type: 'text', text: SPLIT_VLM_PROMPT },
+            { type: 'image_url', image_url: { url: `data:application/pdf;base64,${buffer.toString('base64')}` } },
+          ];
+        }
+
+        try {
+          const splitResponseText = await geminiVisionCall([{ role: 'user', content: splitVisionContent }]);
+          addDebugLog('split_scan_vision_success', { responsePreview: splitResponseText.slice(0, 300) });
+          const splitParsed = extractJsonObjectFromResponse(splitResponseText);
+
+          // Accept the array schema, the legacy single schema, or nothing.
+          let invoiceEntries: Array<Record<string, unknown>> = [];
+          if (splitParsed && Array.isArray(splitParsed.invoices)) {
+            invoiceEntries = (splitParsed.invoices as unknown[])
+              .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
+              .filter((e) => isPlausibleSplitInvoice(e))
+              .slice(0, SPLIT_MAX_INVOICES);
+          } else if (splitParsed && (splitParsed.vendor != null || splitParsed.invoiceNumber != null || splitParsed.total != null || splitParsed.amount != null)) {
+            invoiceEntries = [splitParsed];
+          }
+          addDebugLog('split_scan_detection', { modelClaimedInvoices: invoiceEntries.length });
+
+          if (invoiceEntries.length >= 2) {
+            if (remainingParses < invoiceEntries.length) {
+              return NextResponse.json(
+                {
+                  error: `This PDF contains ${invoiceEntries.length} separate invoices, but you only have ${remainingParses} parse${remainingParses === 1 ? '' : 's'} left this month (limit ${parseLimit.limit}). Each invoice in a multi-invoice PDF consumes one parse. Upgrade your plan or wait for the 1st of next month.`,
+                  code: 'SPLIT_LIMIT_EXCEEDED',
+                  detectedInvoices: invoiceEntries.length,
+                  remaining: remainingParses,
+                  limit: parseLimit.limit,
+                },
+                { status: 422 },
+              );
+            }
+
+            console.warn(`[parse] Splitting scanned PDF into ${invoiceEntries.length} invoices (AI-detected boundaries)`);
+            const splitInvoices: ReturnType<typeof buildInvoiceResponse>[] = [];
+            const splitErrors: string[] = [];
+
+            for (let i = 0; i < invoiceEntries.length; i++) {
+              const entryStart = Date.now();
+              try {
+                const entry = cleanParsedInvoice(invoiceEntries[i]);
+                const entryConfidence = computeOverallConfidence(entry);
+
+                if (entry.vendor == null && entry.invoiceNumber == null && entry.total == null && entry.amount == null) {
+                  throw new Error('AI returned no usable data for this invoice');
+                }
+
+                // Page attribution → per-invoice sub-PDF preview + filename
+                const pages = extractPageListFromSplitInvoice(invoiceEntries[i], analysis.pageCount);
+                let invoiceFileName = sanitizedName;
+                let invoiceFileData = buffer.toString('base64');
+                let pagesLabel: string | null = null;
+                if (pages && pages.length > 0) {
+                  pagesLabel = pages.join(',');
+                  const subPdf = await buildPageRangePdf(buffer, pages[0], pages[pages.length - 1]);
+                  if (subPdf) {
+                    invoiceFileData = subPdf.toString('base64');
+                    invoiceFileName = makeSplitFileName(sanitizedName, pages[0], pages[pages.length - 1]);
+                  }
+                }
+
+                const r = await processAndSaveInvoice(invoiceCtx, {
+                  parsed: entry,
+                  overallConfidence: entryConfidence,
+                  fileName: invoiceFileName,
+                  fileDataBase64: invoiceFileData,
+                  processingTime: (Date.now() - entryStart) / 1000,
+                  splitMeta: pagesLabel
+                    ? { from: sanitizedName, pages: pagesLabel, index: i + 1, total: invoiceEntries.length }
+                    : { from: sanitizedName, pages: 'unknown', index: i + 1, total: invoiceEntries.length },
+                });
+                splitInvoices.push(buildInvoiceResponse(r.invoice, r.duplicateCheckResult, r.approvalCheckResult, r.tamperingCheck));
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                addDebugLog(`split_invoice_${i + 1}_failed`, { error: msg });
+                if (i === 0) throw err;
+                splitErrors.push(`Invoice ${i + 1}: ${msg}`);
+              }
+            }
+
+            if (splitInvoices.length === 0) {
+              throw new Error(splitErrors[0] || 'All invoices in this PDF failed to parse');
+            }
+
+            addDebugLog('split_complete', { saved: splitInvoices.length, errors: splitErrors.length });
+
+            if (debugEnabled && debugAuthUserId && debugLogs.length > 0) {
+              try {
+                await db.parseDebugLog.create({
+                  data: {
+                    userId: debugAuthUserId,
+                    filename: debugFileName ?? undefined,
+                    fileType: debugFileType ?? undefined,
+                    logs: JSON.parse(JSON.stringify(debugLogs)),
+                    success: true,
+                  },
+                });
+                _debugLogSaved = true;
+              } catch (logErr) {
+                console.warn('[parse-debug] Failed to save split debug log:', logErr instanceof Error ? logErr.message : String(logErr));
+              }
+            }
+
+            return NextResponse.json({
+              split: true,
+              splitCount: splitInvoices.length,
+              filename: sanitizedName,
+              invoices: splitInvoices,
+              errors: splitErrors,
+            });
+          } else if (invoiceEntries.length === 1) {
+            // Single invoice claimed (common: multi-page scan of ONE invoice).
+            // Process with the standard pipeline, response in today's shape.
+            const entry = cleanParsedInvoice(invoiceEntries[0]);
+            const entryConfidence = computeOverallConfidence(entry);
+
+            if (entry.vendor == null && entry.invoiceNumber == null && entry.total == null && entry.amount == null) {
+              addDebugLog('split_scan_single_empty', {});
+              // fall through to legacy extraction
+            } else {
+              const pages = extractPageListFromSplitInvoice(invoiceEntries[0], analysis.pageCount);
+              let invoiceFileName = sanitizedName;
+              let invoiceFileData = buffer.toString('base64');
+              if (pages && pages.length > 0) {
+                const subPdf = await buildPageRangePdf(buffer, pages[0], pages[pages.length - 1]);
+                if (subPdf) {
+                  invoiceFileData = subPdf.toString('base64');
+                  invoiceFileName = makeSplitFileName(sanitizedName, pages[0], pages[pages.length - 1]);
+                }
+              }
+
+              const r = await processAndSaveInvoice(invoiceCtx, {
+                parsed: entry,
+                overallConfidence: entryConfidence,
+                fileName: invoiceFileName,
+                fileDataBase64: invoiceFileData,
+                processingTime: (Date.now() - scanStart) / 1000,
+                splitMeta: null,
+              });
+
+              if (debugEnabled && debugAuthUserId && debugLogs.length > 0) {
+                try {
+                  await db.parseDebugLog.create({
+                    data: {
+                      userId: debugAuthUserId,
+                      filename: debugFileName ?? undefined,
+                      fileType: debugFileType ?? undefined,
+                      logs: JSON.parse(JSON.stringify(debugLogs)),
+                      success: true,
+                    },
+                  });
+                  _debugLogSaved = true;
+                } catch (logErr) {
+                  console.warn('[parse-debug] Failed to save debug log:', logErr instanceof Error ? logErr.message : String(logErr));
+                }
+              }
+
+              return NextResponse.json(buildInvoiceResponse(r.invoice, r.duplicateCheckResult, r.approvalCheckResult, r.tamperingCheck));
+            }
+          }
+          // invoiceEntries.length === 0 → nothing usable from the split call;
+          // fall through to the legacy extraction below (debug-logged).
+        } catch (splitErr) {
+          addDebugLog('split_scan_vision_failed', { error: splitErr instanceof Error ? splitErr.message : String(splitErr) });
+          // Fall through to the legacy extraction pipeline — the raw-JPEG /
+          // direct-PDF paths may still succeed via different providers.
+        }
+      }
+    }
+
     // ── AI extraction: PDFs and images both go to vision model ──────
     // Previously, text-based PDFs used geminiChatCall (text cascade) which
     // has fewer providers and fails more often. Now ALL files go through
     // geminiVisionCall (4-provider vision cascade) for reliability.
     // Text extraction is only used as a fallback if vision also fails.
-    let responseText: string;
+    // Initialized to '' so the definite-assignment check below is also the
+    // "empty response" guard (fixes a pre-existing TS2454 on main).
+    let responseText: string = '';
 
     if (file.type === 'application/pdf') {
       const pdfResult = await extractPdfContent(buffer);
@@ -838,243 +1976,20 @@ export async function POST(req: NextRequest) {
 
     addDebugLog('raw_ai_response', { length: responseText.length, preview: responseText.slice(0, 500) });
 
-    // ─── Clean the AI response before parsing as JSON ────────────────────
-    // The vision model (qwen3.6-27b) is a reasoning model and may leak its
-    // thinking process before the JSON output. We need to extract just the
-    // JSON from the response.
-    let cleanResponse = responseText;
-
-    // Strategy 1: Extract from markdown code fences (```json ... ```)
-    const fenceMatch = cleanResponse.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (fenceMatch) {
-      cleanResponse = fenceMatch[1].trim();
+    // ─── Clean + parse the AI response (shared with the split pipeline) ──
+    // Handles markdown fences, reasoning-model thinking leaks, the
+    // {"vendor anchor heuristic, and the prose-salvage last resort.
+    // See extractJsonObjectFromResponse for the full strategy chain.
+    let parsed = extractJsonObjectFromResponse(responseText);
+    if (!parsed || Object.keys(parsed).length === 0) {
+      return NextResponse.json({ error: 'AI response could not be parsed as valid JSON.', raw: responseText }, { status: 500 });
     }
 
-    // Strategy 2: Find the ACTUAL JSON object by looking for {"vendor" or
-    // { "vendor" — this is the start of our expected JSON schema.
-    // The reasoning model writes thinking text that may contain { characters
-    // inside prose (e.g. "Vendor (Dodavatel): {Alfa Tech}"), so we can't
-    // just use the first {.
-    if (!fenceMatch) {
-      // Try to find the JSON object that starts with {"vendor or { "vendor
-      const jsonStartMatch = cleanResponse.match(/\{\s*"vendor"\s*:/);
-      if (jsonStartMatch && jsonStartMatch.index !== undefined) {
-        const lastBrace = cleanResponse.lastIndexOf('}');
-        if (lastBrace > jsonStartMatch.index) {
-          cleanResponse = cleanResponse.slice(jsonStartMatch.index, lastBrace + 1);
-        }
-      } else {
-        // Fallback: find first { and last }
-        const firstBrace = cleanResponse.indexOf('{');
-        const lastBrace = cleanResponse.lastIndexOf('}');
-        if (firstBrace >= 0 && lastBrace > firstBrace) {
-          cleanResponse = cleanResponse.slice(firstBrace, lastBrace + 1);
-        }
-      }
-    }
-
-    // Strategy 3: Remove common thinking prefixes
-    cleanResponse = cleanResponse.replace(/^[\s\S]*?(?=\{)/, (match) => {
-      const beforeJson = match.trim();
-      if (beforeJson.length < 5) return match;
-      if (/the user wants|I need to|I should|I will|I'll|I'm going to|Let me|The user is/i.test(beforeJson)) {
-        return '';
-      }
-      return match;
-    });
-
-    // Clean up any remaining markdown
-    cleanResponse = cleanResponse.replace(/```json\s*/g, '').replace(/```\s*$/g, '').trim();
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(cleanResponse);
-    } catch {
-      // If JSON.parse still fails, try to find any valid JSON object in the text
-      const jsonRegex = /\{[\s\S]*\}/;
-      const jsonMatch = responseText.match(jsonRegex);
-      if (jsonMatch) {
-        try {
-          parsed = JSON.parse(jsonMatch[0]);
-        } catch {
-          // ─── LAST RESORT: Prose-to-JSON extraction ──────────────────
-          parsed = extractFieldsFromProse(responseText);
-          if (Object.keys(parsed).length === 0) {
-            return NextResponse.json({ error: 'AI response could not be parsed as valid JSON.', raw: responseText }, { status: 500 });
-          }
-        }
-      } else {
-        parsed = extractFieldsFromProse(responseText);
-        if (Object.keys(parsed).length === 0) {
-          return NextResponse.json({ error: 'AI response could not be parsed as valid JSON.', raw: responseText }, { status: 500 });
-        }
-      }
-    }
-
-    // ─── Post-parse cleanup: detect and fix thinking-leak field values ──
-    // Reasoning models (qwen3.6-27b) sometimes leak their thinking into
-    // JSON values. Examples:
-    //   vendor: "High confidence" → should be the actual vendor name
-    //   invoiceNumber: "High" → should be the actual invoice number
-    //   vendor: "The vendor is Acme Corp" → should be "Acme Corp"
-    // We detect and clean these patterns.
-    const THINKING_LEAK_PATTERNS = /^(high|low|medium|none|n\/a|not found|unknown|the vendor is|the invoice number is|confidence:?\s)/i;
-    const stringFields = ['vendor', 'invoiceNumber', 'invoiceDate', 'dueDate', 'currency'];
-    for (const field of stringFields) {
-      if (typeof parsed[field] === 'string') {
-        const val = (parsed[field] as string).trim();
-        // Check for thinking leaks
-        if (THINKING_LEAK_PATTERNS.test(val) || val.toLowerCase() === 'high confidence') {
-          console.warn(`[parse] Detected thinking-leak in field "${field}": "${val}" → setting to null`);
-          parsed[field] = null;
-        }
-        // Check for "The vendor is X" pattern → extract X
-        const prefixMatch = val.match(/^the\s+(?:vendor|invoice\s+number|date|currency)\s+is\s+(.+)/i);
-        if (prefixMatch) {
-          parsed[field] = prefixMatch[1].trim();
-        }
-      }
-    }
-
-    // ─── Coerce non-string fields to strings (defensive) ──────────────
-    // Vision models sometimes return string fields as arrays or objects
-    // (e.g. vendor: ["Acme Ltd"] or vendor: {name: "Acme Ltd"}).
-    // Coerce them to strings so downstream code that calls .trim() doesn't crash.
-    for (const field of stringFields) {
-      const val = parsed[field];
-      if (val === null || val === undefined) continue;
-      if (typeof val === 'string') continue;
-      if (Array.isArray(val)) {
-        // Take first element if it's a string, else stringify
-        parsed[field] = typeof val[0] === 'string' ? val[0] : String(val[0] ?? '');
-        console.warn(`[parse] Coerced ${field} from array to string: ${JSON.stringify(val)} → ${parsed[field]}`);
-      } else if (typeof val === 'object') {
-        // Try common keys: name, vendor, company
-        const v = val as Record<string, unknown>;
-        const candidate = v.name ?? v.vendor ?? v.company ?? v.value ?? '';
-        parsed[field] = typeof candidate === 'string' ? candidate : String(candidate ?? '');
-        console.warn(`[parse] Coerced ${field} from object to string: ${JSON.stringify(val)} → ${parsed[field]}`);
-      } else {
-        parsed[field] = String(val);
-        console.warn(`[parse] Coerced ${field} from ${typeof val} to string: ${val} → ${parsed[field]}`);
-      }
-    }
-
-    // ─── Post-parse cleanup: fix European number format in numeric fields ──
-    // The AI might return numbers as strings with European format
-    // (e.g. "12 705,00" or "12705,00"). Convert to proper float.
-    const numericFields = ['amount', 'vatAmount', 'total'];
-    for (const field of numericFields) {
-      if (typeof parsed[field] === 'string') {
-        const strVal = parsed[field] as string;
-        // Parse number from string — handle both European and US formats.
-        //
-        // European: "1.234,56" or "1 234,56" (dot/space = thousands, comma = decimal)
-        // US:       "1,234.56"              (comma = thousands, dot = decimal)
-        //
-        // Strategy: detect which format by checking if there's a comma AFTER
-        // the last dot (European) or a dot AFTER the last comma (US).
-        let cleaned = strVal;
-
-        // Step 1: Remove currency symbols and labels
-        cleaned = cleaned
-          .replace(/[€$£¥Kč\sczk]/gi, '')  // remove currency chars + spaces
-          .trim();
-
-        // Step 2: Detect format
-        const lastComma = cleaned.lastIndexOf(',');
-        const lastDot = cleaned.lastIndexOf('.');
-
-        if (lastComma > lastDot) {
-          // European format: comma is decimal separator
-          // Remove dots (thousands separator): "1.234,56" → "1234,56"
-          cleaned = cleaned.replace(/\./g, '');
-          // Replace comma with dot: "1234,56" → "1234.56"
-          cleaned = cleaned.replace(/,/g, '.');
-        } else if (lastDot > lastComma) {
-          // US format: dot is decimal separator
-          // Remove commas (thousands separator): "1,234.56" → "1234.56"
-          cleaned = cleaned.replace(/,/g, '');
-        }
-        // If neither comma nor dot, just parse as-is
-
-        const num = parseFloat(cleaned);
-        if (!isNaN(num)) {
-          parsed[field] = num;
-          console.warn(`[parse] Converted field "${field}" from string "${strVal}" to number ${num} (cleaned: ${cleaned})`);
-        } else {
-          console.warn(`[parse] Could not parse number from "${strVal}" (cleaned: ${cleaned})`);
-        }
-      }
-    }
-
-    // ─── Fallback: compute total from amount + VAT if total is missing ──
-    // If the AI couldn't extract total but did extract amount (net) and
-    // vatAmount, compute total = amount + vatAmount.
-    if (typeof parsed.total !== 'number' || parsed.total === null) {
-      const amt = typeof parsed.amount === 'number' ? parsed.amount : null;
-      const vat = typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null;
-      if (amt !== null && vat !== null) {
-        const computedTotal = Math.round((amt + vat) * 100) / 100;
-        parsed.total = computedTotal;
-        console.warn(`[parse] Total was missing — computed from amount(${amt}) + vat(${vat}) = ${computedTotal}`);
-      } else if (amt !== null && vat === null) {
-        // If we have amount but no VAT, assume amount IS the total
-        parsed.total = amt;
-        console.warn(`[parse] Total was missing — using amount(${amt}) as total (no VAT extracted)`);
-      }
-    }
-
-    // ─── Fallback: compute total from line items if still missing ──────
-    if (typeof parsed.total !== 'number' || parsed.total === null) {
-      if (Array.isArray(parsed.lineItems) && parsed.lineItems.length > 0) {
-        const lineTotal = parsed.lineItems.reduce((sum: number, item: Record<string, unknown>) => {
-          const qty = typeof item.quantity === 'number' ? item.quantity : 1;
-          const price = typeof item.unitPrice === 'number' ? item.unitPrice : 0;
-          return sum + (qty * price);
-        }, 0);
-        if (lineTotal > 0) {
-          parsed.total = Math.round(lineTotal * 100) / 100;
-          console.warn(`[parse] Total was missing — computed from ${parsed.lineItems.length} line items = ${parsed.total}`);
-        }
-      }
-    }
-
-    // ─── Post-parse cleanup: detect VAT rate mistaken for VAT amount ──
-    // If vatAmount is a small number that looks like a percentage (e.g. 21.00
-    // when the VAT rate is 21%), it's probably the rate, not the amount.
-    // Fix: if vatAmount < 100 and total > 0, calculate the actual VAT from
-    // the total (assuming the total includes VAT).
-    if (typeof parsed.vatAmount === 'number' && typeof parsed.total === 'number' && parsed.total > 0) {
-      const vat = parsed.vatAmount as number;
-      const total = parsed.total as number;
-      // If the VAT "amount" looks like a percentage (0-100) and is much
-      // smaller than what the actual VAT should be, recalculate
-      if (vat > 0 && vat <= 100 && vat < total * 0.01) {
-        // Try to find the VAT rate from the document
-        const possibleRates = [21, 20, 19, 15, 10, 25, 12, 5, 0]; // common EU rates
-        for (const rate of possibleRates) {
-          if (Math.abs(vat - rate) < 0.5) {
-            // Found the rate — calculate actual VAT amount
-            const calculatedVat = Math.round(total * rate / (100 + rate) * 100) / 100;
-            console.warn(`[parse] VAT ${vat} looks like rate ${rate}%, not amount. Recalculated VAT amount: ${calculatedVat} (from total ${total})`);
-            parsed.vatAmount = calculatedVat;
-            parsed.amount = Math.round((total - calculatedVat) * 100) / 100;
-            break;
-          }
-        }
-      }
-    }
-
-    const processingTime = (Date.now() - startTime) / 1000;
-
-    // Extract per-field confidence
-    const fieldConfidence = parsed.fieldConfidence as Record<string, number> | undefined;
-    let overallConfidence = typeof parsed.confidence === 'number'
-      ? Math.min(1, Math.max(0, parsed.confidence))
-      : (fieldConfidence
-        ? Object.values(fieldConfidence).reduce((a, b) => a + b, 0) / Object.values(fieldConfidence).length
-        : 0.8);
+    // ─── Clean the parsed invoice ────────────────────────────────────────
+    // Thinking-leak values, non-string coercion, European number formats,
+    // missing-total fallbacks, VAT rate/amount confusion. See cleanParsedInvoice.
+    parsed = cleanParsedInvoice(parsed);
+    let overallConfidence = computeOverallConfidence(parsed);
 
     // ─── All-nulls fallback ──────────────────────────────────────────────
     // If the AI returned confidence === 0 AND every primary field is null,
@@ -1096,60 +2011,30 @@ export async function POST(req: NextRequest) {
           const imgBuf = await renderPdfFirstPageToPng(buffer);
           if (imgBuf) {
             addDebugLog('all_nulls_fallback_rendered', { imageBytes: imgBuf.length });
-            const fallbackContent: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> = [
+            const fallbackContent: VisionContent = [
               { type: 'text', text: VLM_PROMPT },
               { type: 'image_url', image_url: { url: `data:image/png;base64,${imgBuf.toString('base64')}` } },
             ];
             const fallbackResponse = await geminiVisionCall([{ role: 'user', content: fallbackContent }]);
             addDebugLog('all_nulls_fallback_response', { responseLength: fallbackResponse.length, responsePreview: fallbackResponse.slice(0, 300) });
 
-            // Extract JSON from the fallback response (reuse the same
-            // cleaning strategy as the primary path).
-            let cleanFallback = fallbackResponse;
-            const fenceMatch2 = cleanFallback.match(/```(?:json)?\s*([\s\S]*?)```/);
-            if (fenceMatch2) {
-              cleanFallback = fenceMatch2[1].trim();
-            } else {
-              const jsonStartMatch2 = cleanFallback.match(/\{\s*"vendor"\s*:/);
-              if (jsonStartMatch2 && jsonStartMatch2.index !== undefined) {
-                const lastBrace2 = cleanFallback.lastIndexOf('}');
-                if (lastBrace2 > jsonStartMatch2.index) {
-                  cleanFallback = cleanFallback.slice(jsonStartMatch2.index, lastBrace2 + 1);
-                }
-              } else {
-                const firstBrace2 = cleanFallback.indexOf('{');
-                const lastBrace2 = cleanFallback.lastIndexOf('}');
-                if (firstBrace2 >= 0 && lastBrace2 > firstBrace2) {
-                  cleanFallback = cleanFallback.slice(firstBrace2, lastBrace2 + 1);
-                }
-              }
-            }
-            cleanFallback = cleanFallback.replace(/```json\s*/g, '').replace(/```\s*$/g, '').trim();
-
-            try {
-              const fallbackParsed = JSON.parse(cleanFallback) as Record<string, unknown>;
-              // Only adopt the fallback if it produced at least one
-              // real field — otherwise we'd be replacing one empty
-              // parse with another.
+            // Extract JSON from the fallback response (same cleaning chain)
+            const fallbackParsed = extractJsonObjectFromResponse(fallbackResponse);
+            // Only adopt the fallback if it produced at least one real
+            // field — otherwise we'd be replacing one empty parse with another.
+            if (fallbackParsed) {
               const fbVendor = fallbackParsed.vendor;
               const fbInvNum = fallbackParsed.invoiceNumber;
               const fbTotal = fallbackParsed.total;
               if (fbVendor != null || fbInvNum != null || fbTotal != null) {
-                parsed = fallbackParsed;
-                // Recompute confidence from the fallback payload.
-                const fc = parsed.fieldConfidence as Record<string, number> | undefined;
-                if (typeof parsed.confidence === 'number') {
-                  overallConfidence = Math.min(1, Math.max(0, parsed.confidence as number));
-                } else if (fc) {
-                  const vals = Object.values(fc);
-                  overallConfidence = vals.reduce((a, b) => a + b, 0) / vals.length;
-                }
+                parsed = cleanParsedInvoice(fallbackParsed);
+                overallConfidence = computeOverallConfidence(parsed);
                 addDebugLog('all_nulls_fallback_used', { vendor: parsed.vendor, total: parsed.total, confidence: overallConfidence });
               } else {
                 addDebugLog('all_nulls_fallback_empty', {});
               }
-            } catch (parseErr) {
-              addDebugLog('all_nulls_fallback_parse_failed', { error: parseErr instanceof Error ? parseErr.message : String(parseErr) });
+            } else {
+              addDebugLog('all_nulls_fallback_parse_failed', {});
             }
           } else {
             addDebugLog('all_nulls_fallback_no_image', {});
@@ -1160,480 +2045,38 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ---- QUICK WIN #1: Validation Rules Engine ----
-    const validationResults = runValidationRules(
+    const processingTime = (Date.now() - startTime) / 1000;
+
+    // ─── Per-invoice pipeline (shared with the split pipeline) ───────────
+    // Validation rules → variance → normalization → tampering → identity
+    // checksums → vendor profiles → save → duplicates → approvals →
+    // custom rules → audit log → webhook. See processAndSaveInvoice.
+    const result = await processAndSaveInvoice(
       {
-        vendor: parsed.vendor as string | null,
-        invoiceNumber: parsed.invoiceNumber as string | null,
-        invoiceDate: parsed.invoiceDate as string | null,
-        dueDate: parsed.dueDate as string | null,
-        amount: typeof parsed.amount === 'number' ? parsed.amount : null,
-        vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
-        total: typeof parsed.total === 'number' ? parsed.total : null,
-        lineItems: Array.isArray(parsed.lineItems) ? parsed.lineItems as Array<{ description?: string; quantity?: number; unitPrice?: number }> : null,
+        authUserId: auth.userId,
+        user: { plan: user.plan },
+        userSettings,
+        enabledCustomFields: customFields,
+        fileMimeType: file.type,
+        fileMetadata,
+        imageBase64ForVisualCheck: file.type.startsWith('image/') ? base64 : null,
+        emailSource,
+        emailFromAddress,
+        emailFromName,
+        emailSubject,
+        emailDate,
+        pendingReviewId,
+        addDebugLog,
       },
-      userSettings.validationRules
-    );
-
-    // ---- QUICK WIN #2: Variance Tolerance Checking ----
-    const varianceChecks = runVarianceChecks(
       {
-        amount: typeof parsed.amount === 'number' ? parsed.amount : null,
-        total: typeof parsed.total === 'number' ? parsed.total : null,
-        vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
-        lineItems: Array.isArray(parsed.lineItems) ? parsed.lineItems as Array<{ quantity?: number; unitPrice?: number; unitTotal?: number }> : null,
+        parsed,
+        overallConfidence,
+        fileName: sanitizedName,
+        fileDataBase64: base64,
+        processingTime,
+        splitMeta: null,
       },
-      userSettings.varianceThresholds
     );
-
-    // ---- QUICK WIN #10: Automatic Data Normalization ----
-    const normalized = normalizeInvoiceData({
-      vendor: parsed.vendor as string | null,
-      invoiceDate: parsed.invoiceDate as string | null,
-      dueDate: parsed.dueDate as string | null,
-      amount: typeof parsed.amount === 'number' ? parsed.amount : null,
-      total: typeof parsed.total === 'number' ? parsed.total : null,
-      currency: parsed.currency as string | null,
-    });
-
-    // ---- QUICK WIN #8: Metadata Tampering Detection (PDF + Image EXIF + AI patterns) ----
-    const metadataTamperingCheck = checkTampering(fileMetadata, file.type, {
-      invoiceDate: parsed.invoiceDate as string | null,
-      vendor: parsed.vendor as string | null,
-    });
-
-    // ---- AI Visual Artifact Detection (VLM-based, for image files only) ----
-    let visualAiCheck: TamperingCheck | null = null;
-    if (file.type.startsWith('image/')) {
-      visualAiCheck = await analyzeImageForAiArtifacts(base64, file.type);
-    }
-
-    // Merge visual AI checks into metadata tampering check
-    let tamperingCheck = metadataTamperingCheck;
-    if (visualAiCheck) {
-      const mergedChecks = [...metadataTamperingCheck.checks, ...visualAiCheck.checks];
-      tamperingCheck = {
-        isSuspicious: metadataTamperingCheck.isSuspicious || visualAiCheck.isSuspicious,
-        checks: mergedChecks,
-      };
-    }
-
-    // Extract custom field values if present
-    const customFieldValues: Record<string, unknown> = {};
-    if (customFields.length > 0) {
-      for (const cf of customFields) {
-        if (parsed[cf.name] !== undefined) {
-          customFieldValues[cf.name] = parsed[cf.name];
-        }
-      }
-    }
-
-    // ─── Stamp email provenance onto customFields ──────────────────────
-    // We add this AFTER extracting customFieldValues so the source metadata
-    // is preserved even if the user's template doesn't include a "source"
-    // field. This way, /api/parse handles source tracking once at creation
-    // time — no post-creation update needed in the approve route.
-    if (emailSource) {
-      customFieldValues.source = 'email';
-      if (emailFromAddress) customFieldValues.emailFromAddress = emailFromAddress;
-      if (emailFromName) customFieldValues.emailFromName = emailFromName;
-      if (emailSubject) customFieldValues.emailSubject = emailSubject;
-      if (emailDate) customFieldValues.emailDate = emailDate;
-      if (pendingReviewId) customFieldValues.pendingReviewId = pendingReviewId;
-    }
-
-    // ─── Deterministic identity verification (IBAN / IČO) ───────────────
-    // Pure-code checksum validation — no AI calls, no credits. A single
-    // hallucinated digit in an IBAN or IČO is the most expensive OCR failure
-    // mode (wrong bank account = money lost), and both fields carry built-in
-    // checksums designed to catch exactly that. IČO is validated ONLY when
-    // the vendor is detected as Czech (VAT/IBAN prefix) so foreign company
-    // IDs are never falsely flagged.
-    const identityFields = extractIdentityFields({
-      customFields: customFieldValues,
-      rawExtraction: parsed as Record<string, unknown>,
-    });
-    const identityChecks = verifyIdentityFields(identityFields);
-
-    // ─── Vendor profile check (deterministic, no AI) ────────────────────
-    // Known vendor? Compare this extraction's identity fields + amount
-    // against the learned profile and FLAG mismatches as warnings (possible
-    // hallucinations — a human decides). Never auto-changes anything.
-    // Best-effort: wrapped in try/catch so a missing table (pre-migration)
-    // or transient error can never block parsing.
-    const pickStrField = (keys: string[]): string | null => {
-      for (const k of keys) {
-        const v = (parsed as Record<string, unknown>)[k];
-        if (typeof v === 'string' && v.trim()) return v;
-      }
-      return null;
-    };
-    const vendorIdentity: VendorIdentity = {
-      vendorName: (parsed.vendor as string) || null,
-      vatId: identityFields.vatId,
-      iban: identityFields.iban,
-      ico: identityFields.ico,
-      email: pickStrField(['email', 'emailAddress']),
-      phone: pickStrField(['phone', 'phone_number', 'telephone']),
-      address: pickStrField(['address', 'vendorAddress']),
-    };
-    let vendorProfileChecks: import('@/lib/invoice-engine').ValidationRuleResult[] = [];
-    try {
-      if (vendorIdentity.vendorName) {
-        const profile = await findVendorProfile(auth.userId, vendorIdentity);
-        if (profile) {
-          vendorProfileChecks = checkVendorProfile(
-            profile,
-            vendorIdentity,
-            typeof parsed.total === 'number' ? parsed.total : (typeof parsed.amount === 'number' ? parsed.amount : null),
-            (parsed.currency as string) || null,
-          );
-        }
-      }
-    } catch {
-      // Vendor profiles are best-effort — never block the parse.
-    }
-
-    // Combine validation + variance into full results
-    const fullValidationResults = {
-      ...validationResults,
-      rules: [...validationResults.rules, ...identityChecks, ...vendorProfileChecks],
-      varianceChecks,
-      tamperingCheck,
-    };
-
-    // Determine overall validation status
-    let validationStatus = validationResults.status;
-    if (varianceChecks.some((v) => v.status === 'reject')) validationStatus = 'fail';
-    else if (varianceChecks.some((v) => v.status === 'warn') && validationStatus === 'pass') validationStatus = 'warning';
-    if (tamperingCheck.isSuspicious) validationStatus = 'fail';
-    // Identity checksum failures (IBAN mod-97, Czech IČO mod-11) — an 'error'
-    // (e.g. IBAN) sends the invoice to review; a 'warning' only flags it.
-    if (identityChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
-    else if (identityChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
-    // Vendor-profile mismatches are always warnings (possible OCR error OR
-    // genuine vendor change — flag for human review, don't hard-fail).
-    if (vendorProfileChecks.some((c) => c.severity === 'error')) validationStatus = 'fail';
-    else if (vendorProfileChecks.some((c) => c.severity === 'warning') && validationStatus === 'pass') validationStatus = 'warning';
-
-    // ─── NULL byte sanitization ──────────────────────────────────────────
-    // Vision models occasionally emit NUL (\u0000) bytes — typically when
-    // OCR'ing scanned PDFs with embedded subset fonts. SQLite rejects NUL
-    // bytes inside TEXT columns with "database disk image is malformed",
-    // which would crash the entire parse. stripNullBytes walks the parsed
-    // payload recursively and removes them from every string value.
-    parsed = stripNullBytes(parsed) as Record<string, unknown>;
-    const sanitizedVendor = (parsed.vendor as string) || null;
-    const sanitizedInvNumber = (parsed.invoiceNumber as string) || null;
-    const sanitizedInvDate = (parsed.invoiceDate as string) || null;
-    const sanitizedDueDate = (parsed.dueDate as string) || null;
-    const sanitizedCurrency = (parsed.currency as string) || 'USD';
-    const sanitizedFileName = sanitizedName.replace(/\u0000/g, '');
-    const sanitizedFieldConfidence = fieldConfidence ? stripNullBytes(fieldConfidence) : fieldConfidence;
-    const sanitizedRawExtraction = stripNullBytes(parsed);
-    const sanitizedLineItems = parsed.lineItems ? stripNullBytes(parsed.lineItems) : parsed.lineItems;
-    const sanitizedValidationResults = stripNullBytes(fullValidationResults);
-    const sanitizedCustomFieldValues = Object.keys(customFieldValues).length > 0 ? stripNullBytes(customFieldValues) as Record<string, unknown> : customFieldValues;
-    const sanitizedNormalized = stripNullBytes(normalized) as { vendor?: string; invDate?: string; dueDate?: string; amount?: number | null; total?: number | null; currency?: string };
-    const sanitizedFileMetadata = fileMetadata ? stripNullBytes(fileMetadata) : fileMetadata;
-
-    addDebugLog('ai_response_parsed', {
-      vendor: sanitizedVendor,
-      invNumber: sanitizedInvNumber,
-      invDate: sanitizedInvDate,
-      total: parsed.total,
-      confidence: overallConfidence,
-    });
-
-    // Save to database
-    const invoice = await db.invoice.create({
-      data: {
-        userId: auth.userId,
-        filename: sanitizedFileName,
-        vendor: sanitizedVendor,
-        invNumber: sanitizedInvNumber,
-        invDate: sanitizedInvDate,
-        dueDate: sanitizedDueDate,
-        amount: typeof parsed.amount === 'number' ? parsed.amount : null,
-        vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
-        total: typeof parsed.total === 'number' ? parsed.total : null,
-        currency: sanitizedCurrency,
-        status: validationStatus === 'fail' ? 'review' : validationStatus === 'warning' ? 'review' : overallConfidence >= 0.85 ? 'done' : 'review',
-        confidence: overallConfidence,
-        fieldConfidence: sanitizedFieldConfidence ? JSON.parse(JSON.stringify(sanitizedFieldConfidence)) : Prisma.JsonNull,
-        rawExtraction: JSON.parse(JSON.stringify(sanitizedRawExtraction)),
-        lineItems: Array.isArray(sanitizedLineItems) ? JSON.parse(JSON.stringify(sanitizedLineItems)) : Prisma.JsonNull,
-        // New fields
-        validationResults: JSON.parse(JSON.stringify(sanitizedValidationResults)),
-        validationStatus,
-        normalizedVendor: sanitizedNormalized.vendor || null,
-        normalizedInvDate: sanitizedNormalized.invDate || null,
-        normalizedDueDate: sanitizedNormalized.dueDate || null,
-        normalizedAmount: sanitizedNormalized.amount,
-        normalizedTotal: sanitizedNormalized.total,
-        normalizedCurrency: sanitizedNormalized.currency,
-        pdfMetadata: sanitizedFileMetadata ? JSON.parse(JSON.stringify(sanitizedFileMetadata)) : Prisma.JsonNull,
-        processingTime: Math.round(processingTime * 100) / 100,
-        customFields: Object.keys(sanitizedCustomFieldValues).length > 0 ? JSON.parse(JSON.stringify(sanitizedCustomFieldValues)) : Prisma.JsonNull,
-        fileData: base64,
-        fileType: file.type,
-        // Auto-purge file data after 30 days to save DB storage
-        // Extraction results are kept forever; only the binary file preview expires
-        fileDataExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-      },
-    });
-
-    // ─── Increment the hard monthly parse counter ─────────────────────
-    // This counter is NOT affected by invoice deletion — once you've
-    // parsed 15 invoices this month, you can't parse more even if you
-    // delete them all. Resets on the 1st of each month.
-    await incrementMonthlyParseCount(auth.userId);
-
-    // ---- Duplicate Detection ----
-    let duplicateCheckResult: { isDuplicate: boolean; duplicateCount: number } | null = null;
-    if (hasFeature(user.plan, 'duplicate_detection') && invoice.vendor && invoice.total !== null && invoice.invDate) {
-      const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-      const duplicates = await db.invoice.findMany({
-        where: {
-          userId: auth.userId,
-          id: { not: invoice.id },
-          vendor: invoice.vendor,
-          total: invoice.total,
-          invDate: invoice.invDate,
-          createdAt: { gte: new Date(ninetyDaysAgo) },
-        },
-        take: 5,
-      });
-      if (duplicates.length > 0) {
-        await db.invoice.update({ where: { id: invoice.id }, data: { isDuplicate: true } });
-        await db.auditLog.create({
-          data: {
-            userId: auth.userId,
-            invoiceId: invoice.id,
-            action: 'uploaded',
-            details: { filename: sanitizedName, confidence: overallConfidence, flaggedAsDuplicate: true, duplicateCount: duplicates.length },
-          },
-        });
-        duplicateCheckResult = { isDuplicate: true, duplicateCount: duplicates.length };
-      } else {
-        duplicateCheckResult = { isDuplicate: false, duplicateCount: 0 };
-      }
-    }
-
-    // ─── Vendor profile update (weighted vote; deterministic, no AI) ─────
-    // Registers this extraction against the vendor's learned profile:
-    // matching values reinforce, differing values accumulate as candidates
-    // and can only flip the canonical value after proven consistency (see
-    // src/lib/vendor-profiles.ts). New vendors get a profile automatically.
-    // Best-effort: a missing table (pre-migration) or transient error must
-    // never block parsing.
-    try {
-      await updateVendorProfile(
-        auth.userId,
-        vendorIdentity,
-        invoice.total ?? (typeof invoice.amount === 'number' ? invoice.amount : null),
-        invoice.currency,
-      );
-    } catch {
-      // Vendor profiles are best-effort — never block the parse.
-    }
-
-    // ---- Approval Workflow ----
-    // Rules are evaluated with PRIORITY: block > flag_for_review > auto_approve.
-    // This prevents a "flag above $10,000" rule from shadowing a "block above
-    // $100,000" rule when an invoice is $200,000 (both match, but block wins).
-    let approvalCheckResult: { approvalStatus: string; matchedRuleId: string | null } | null = null;
-    if (hasFeature(user.plan, 'approval_workflows')) {
-      const rules = await db.approvalRule.findMany({
-        where: { userId: auth.userId, active: true },
-        orderBy: { createdAt: 'desc' },
-      });
-      const total = invoice.total ?? 0;
-
-      const matching = rules.filter((rule) => {
-        const min = rule.minAmount ?? -Infinity;
-        const max = rule.maxAmount ?? Infinity;
-        const amountMatch = total >= min && total <= max;
-
-        // Currency filter — if rule has a currency, invoice must match (case-insensitive)
-        const currencyMatch = !rule.currency ||
-          (invoice.currency?.toUpperCase() === rule.currency.toUpperCase());
-
-        // Vendor filter — if rule has a vendor, invoice vendor must contain it (case-insensitive)
-        const vendorMatch = !rule.vendor ||
-          (invoice.vendor && invoice.vendor.toLowerCase().includes(rule.vendor.toLowerCase()));
-
-        return amountMatch && currencyMatch && vendorMatch;
-      });
-
-      let approvalStatus = 'none';
-      let matchedRuleId: string | null = null;
-      const blockRule = matching.find((r) => r.action === 'block');
-      const flagRule = matching.find((r) => r.action === 'flag_for_review');
-      const autoRule = matching.find((r) => r.action === 'auto_approve');
-      if (blockRule) {
-        approvalStatus = 'blocked';
-        matchedRuleId = blockRule.id;
-      } else if (flagRule) {
-        approvalStatus = 'pending_review';
-        matchedRuleId = flagRule.id;
-      } else if (autoRule) {
-        approvalStatus = 'auto_approved';
-        matchedRuleId = autoRule.id;
-      }
-
-      if (approvalStatus !== 'none') {
-        // When auto-approved, also mark the invoice as "reviewed" (checked)
-        // so it shows up as checked in the invoices tab and is included in
-        // "Export Checked" exports. The user set up an auto-approve rule,
-        // so their intent is clear: these invoices don't need manual review.
-        const updateData: Record<string, unknown> = { approvalStatus, approvalRuleId: matchedRuleId };
-        if (approvalStatus === 'auto_approved') {
-          // Merge the reviewed flag into existing customFields
-          const existingCustomFields = (invoice.customFields as Record<string, unknown> | null) ?? {};
-          updateData.customFields = {
-            ...existingCustomFields,
-            reviewed: true,
-            reviewedAt: new Date().toISOString(),
-            autoApproved: true, // marker so we know this was auto-checked, not manually
-          };
-          // Also bump lifecycle to 'approved' (same as manual check)
-          if (!invoice.lifecycleStatus || invoice.lifecycleStatus === '' || invoice.lifecycleStatus === 'pending') {
-            updateData.lifecycleStatus = 'approved';
-          }
-        }
-        await db.invoice.update({ where: { id: invoice.id }, data: updateData });
-      }
-      approvalCheckResult = { approvalStatus, matchedRuleId };
-    }
-
-    // ---- Custom Validation Rules (Pro+ user-defined IF/THEN rules) ────────
-    // Custom rules are stored in CustomRule table (conditionJson + action).
-    // Unlike approval rules, custom rules can match on ANY field (vendor,
-    // amount, total, currency, dates, etc.) and have 3 actions:
-    //   - flag_as_warning: append warning to validationResults, no approval impact
-    //   - flag_as_error:   append error to validationResults, no approval impact
-    //   - block:           append error AND override approvalStatus to 'blocked'
-    //
-    // This evaluation runs AFTER the approval workflow so that a 'block' custom
-    // rule can override an 'auto_approve' approval rule (defense-in-depth: the
-    // user explicitly said "block anything matching this pattern", so it wins).
-    //
-    // CRITICAL: Before this block was added, custom rules were stored in the DB
-    // and shown in the UI but NEVER EVALUATED — users could create rules that
-    // silently did nothing. This block fixes that.
-    let customRuleResults: Array<{ ruleId: string; ruleName: string; action: string; matchedConditions: string[] }> = [];
-    if (hasFeature(user.plan, 'custom_validation_rules')) {
-      const customRules = await db.customRule.findMany({
-        where: { userId: auth.userId, active: true },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (customRules.length > 0) {
-        const customMatches = evaluateCustomRules(
-          customRules.map((r) => ({
-            id: r.id,
-            name: r.name,
-            conditionJson: r.conditionJson,
-            action: r.action,
-          })),
-          {
-            vendor: sanitizedVendor,
-            invNumber: sanitizedInvNumber,
-            invDate: sanitizedInvDate,
-            dueDate: sanitizedDueDate,
-            amount: typeof parsed.amount === 'number' ? parsed.amount : null,
-            vatAmount: typeof parsed.vatAmount === 'number' ? parsed.vatAmount : null,
-            total: typeof parsed.total === 'number' ? parsed.total : null,
-            currency: sanitizedCurrency,
-          },
-        );
-
-        if (customMatches.length > 0) {
-          // Append to the invoice's validationResults so the warnings/errors
-          // show up in the validation tab UI alongside the built-in rules.
-          // We re-read the saved invoice's validationResults (which were
-          // written at invoice.create time) and merge in the custom matches.
-          customRuleResults = customMatches;
-
-          const newRuleResults = customMatches.map((m) => {
-            const severity: 'warning' | 'error' = m.action === 'flag_as_warning' ? 'warning' : 'error';
-            return {
-              rule: `custom:${m.ruleName}`,
-              severity,
-              message: `Custom rule "${m.ruleName}" matched: ${m.matchedConditions.join('; ')}.${m.action === 'block' ? ' This invoice is BLOCKED from approval.' : ''}`,
-              field: 'custom',
-            };
-          });
-
-          // Re-read current validationResults, append our new rules, save back
-          const existingResults = (invoice.validationResults as { rules?: Array<{ rule: string; severity: string; message: string; field?: string }> } | null) ?? { rules: [] };
-          const mergedRules = [...(existingResults.rules || []), ...newRuleResults];
-
-          // Recompute validation status — if any custom rule added an error, bump to 'fail';
-          // if any added a warning and current is 'pass', bump to 'warning'.
-          let newValidationStatus = validationStatus;
-          if (newRuleResults.some((r) => r.severity === 'error')) {
-            newValidationStatus = 'fail';
-          } else if (newRuleResults.some((r) => r.severity === 'warning') && newValidationStatus === 'pass') {
-            newValidationStatus = 'warning';
-          }
-
-          // Check if any custom rule says 'block' — if so, override approvalStatus
-          const blockMatch = customMatches.find((m) => m.action === 'block');
-          const updateData: Record<string, unknown> = {
-            validationResults: { ...existingResults, rules: mergedRules },
-            validationStatus: newValidationStatus,
-            // Mirror the original status-derivation logic from line 1351 so the
-            // `status` column stays consistent with the bumped `validationStatus`.
-            // Custom rule errors/warnings always push to 'review' (same as built-in rules).
-            status: newValidationStatus === 'fail' ? 'review' : newValidationStatus === 'warning' ? 'review' : (invoice.status || 'review'),
-          };
-          if (blockMatch) {
-            updateData.approvalStatus = 'blocked';
-            updateData.approvalRuleId = blockMatch.ruleId;
-            // Reflect the override in the returned approvalCheckResult too
-            if (approvalCheckResult) {
-              approvalCheckResult.approvalStatus = 'blocked';
-              approvalCheckResult.matchedRuleId = blockMatch.ruleId;
-            } else {
-              approvalCheckResult = { approvalStatus: 'blocked', matchedRuleId: blockMatch.ruleId };
-            }
-          }
-
-          await db.invoice.update({ where: { id: invoice.id }, data: updateData });
-
-          // Audit log entry for the custom rule match
-          await db.auditLog.create({
-            data: {
-              userId: auth.userId,
-              invoiceId: invoice.id,
-              action: 'custom_rule_matched',
-              details: {
-                matches: customMatches.map((m) => ({
-                  ruleId: m.ruleId,
-                  ruleName: m.ruleName,
-                  action: m.action,
-                  matchedConditions: m.matchedConditions,
-                })),
-              },
-            },
-          });
-        }
-      }
-    }
-
-    // ---- Audit Log (always) ----
-    if (!duplicateCheckResult?.isDuplicate) {
-      await db.auditLog.create({
-        data: {
-          userId: auth.userId,
-          invoiceId: invoice.id,
-          action: 'uploaded',
-          details: { filename: sanitizedName, confidence: overallConfidence },
-        },
-      });
-    }
 
     // ─── Persist debug logs (success path) ──────────────────────────────
     // We save the trace only AFTER all the post-parse side effects
@@ -1657,55 +2100,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Fire webhook: invoice.parsed
-    fireWebhook(auth.userId, 'invoice.parsed', {
-      invoiceId: invoice.id,
-      vendor: invoice.vendor,
-      total: invoice.total,
-      currency: invoice.currency,
-      status: invoice.status,
-      approvalStatus: approvalCheckResult?.approvalStatus ?? 'none',
-      lifecycleStatus: invoice.lifecycleStatus,
-      confidence: invoice.confidence,
-      filename: invoice.filename,
-    }).catch(() => {});
-
-    return NextResponse.json({
-      id: invoice.id,
-      filename: invoice.filename,
-      vendor: invoice.vendor,
-      invoiceNumber: invoice.invNumber,
-      invoiceDate: invoice.invDate,
-      dueDate: invoice.dueDate,
-      amount: invoice.amount,
-      vatAmount: invoice.vatAmount,
-      total: invoice.total,
-      currency: invoice.currency,
-      status: invoice.status,
-      confidence: invoice.confidence,
-      fieldConfidence: invoice.fieldConfidence,
-      lineItems: invoice.lineItems,
-      createdAt: invoice.createdAt,
-      // New response fields
-      validationResults: invoice.validationResults,
-      validationStatus: invoice.validationStatus,
-      normalizedData: {
-        vendor: invoice.normalizedVendor,
-        invDate: invoice.normalizedInvDate,
-        dueDate: invoice.normalizedDueDate,
-        amount: invoice.normalizedAmount,
-        total: invoice.normalizedTotal,
-        currency: invoice.normalizedCurrency,
-      },
-      tamperingCheck: tamperingCheck,
-      processingTime: invoice.processingTime,
-      customFields: invoice.customFields,
-      // Post-processing results
-      isDuplicate: duplicateCheckResult?.isDuplicate ?? invoice.isDuplicate,
-      approvalStatus: approvalCheckResult?.approvalStatus ?? invoice.approvalStatus,
-      duplicateCheck: duplicateCheckResult,
-      approvalCheck: approvalCheckResult,
-    });
+    return NextResponse.json(buildInvoiceResponse(result.invoice, result.duplicateCheckResult, result.approvalCheckResult, result.tamperingCheck));
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error during AI processing';
     console.error('[parse] Error:', message);
