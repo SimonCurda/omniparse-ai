@@ -97,6 +97,7 @@ model User {
   pendingReviews   PendingReview[]
   parseDebugLogs   ParseDebugLog[]
   labels           Label[]
+  vendorProfiles   VendorProfile[]
 }
 
 // ─── User Labels ─────────────────────────────────────────────────────────────
@@ -128,6 +129,50 @@ model Entity {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@index([userId])
+}
+
+// ─── Vendor Profiles (deterministic vendor memory) ──────────────────────────
+// Per-user learned "static facts" per vendor (VAT ID, IBAN, IČO, address…).
+// Built 100% algorithmically from extractions and corrections — NO AI calls,
+// no credits. Purpose: after every extraction, the parsed identity fields are
+// checked against the profile; mismatches are FLAGGED (never auto-changed) as
+// possible hallucinations. New vendors get a profile automatically on first
+// extraction.
+//
+// Anti-slop weighting (a single bad OCR read can never overwrite an
+// established value):
+//   - canonical fields store { value, count } — matching sightings increment
+//   - a DIFFERENT value only becomes canonical after CANONICAL_FLIP_MIN
+//     consistent sightings AND reaching the old value's weight
+//   - human corrections carry CORRECTION_WEIGHT votes and clear the field's
+//     candidates (a confirmed correction beats accumulated votes)
+model VendorProfile {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Primary match key: normalized vendor name (diacritics stripped, legal
+  // suffixes removed: s.r.o., a.s., spol. s r.o., GmbH, Ltd, …)
+  matchKey  String
+  // Optional stronger match key: normalized VAT ID (e.g. "CZ12345678")
+  vatId     String?
+  // Canonical (weighted-voted) static fields: { value: string, count: number }
+  vat       Json?
+  iban      Json?
+  ico       Json?
+  email     Json?
+  phone     Json?
+  address   Json?
+  // Alternative values seen so far: { [field]: { [value]: count } }
+  candidates Json?
+  // Per-currency amount stats for plausibility: { [currency]: { count, sum, min, max } }
+  amountStats Json?
+  invoiceCount Int     @default(0)
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, matchKey])
+  @@index([userId, vatId])
 }
 
 model ExportTemplate {

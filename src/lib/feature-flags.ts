@@ -11,6 +11,12 @@ export const FEATURE_FLAG_DEFAULTS: Record<string, boolean> = {
   // have Google Translate built-in. Flip ON from the admin panel when
   // translations are ready for prime time.
   show_language_toggle: false,
+  // Browser-language auto-detection. OFF by default — every visitor gets
+  // English (the DEFAULT_LANGUAGE). When ON, I18nProvider calls
+  // detectBrowserLanguage() on first load (no stored preference) and serves
+  // the visitor's browser language (EN/CZ/SK/DE). Czech translations stay
+  // in translations.ts regardless; this flag only controls auto-selection.
+  locale_auto_detect: false,
 };
 
 let _flagCache: { data: Record<string, boolean> | null; timestamp: number } = {
@@ -43,4 +49,5 @@ export const ALL_KNOWN_FLAGS: Array<{ flag: string; label: string; description: 
   { flag: 'show_normalized_toggle', label: 'Show "Show Normalized" toggle on invoices tab', description: 'When ON, users see a "Show Normalized" toggle. When OFF, hidden.', defaultEnabled: true },
   { flag: 'show_entity_selector', label: 'Show "Entity selector" bar on dashboard', description: 'When ON, Business/Enterprise users see the Entity selector bar below the header. When OFF (default), the bar is hidden — no real multi-entity feature yet, so it is pure distraction. Flip ON to preview/develop.', defaultEnabled: false },
   { flag: 'show_language_toggle', label: 'Show language toggle (EN/CZ/SK/DE)', description: 'When ON, the globe-icon language toggle appears in the navbar (and the Language card in Settings). When OFF (default), it is hidden — translations are work-in-progress and most browsers have Google Translate built-in. Flip ON when translations are ready for prime time.', defaultEnabled: false },
+  { flag: 'locale_auto_detect', label: 'Auto-detect visitor language (browser-based)', description: 'When ON, the page auto-switches to the visitor\'s browser language (EN/CZ/SK/DE) on first load (no stored preference). When OFF (default), everyone gets English — no Czech switching. Czech translations stay in the repo; flip this ON (alongside show_language_toggle) when you want locale selection live.', defaultEnabled: false },
 ];

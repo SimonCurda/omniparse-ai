@@ -5,7 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Progress } from '@/components/ui/progress';
-import { Upload, FileText, Sparkles, Loader2, AlertCircle, ShieldCheck, ShieldAlert, ShieldX, Timer, CheckCircle, TriangleAlert, Bug, Trash2, ChevronDown } from 'lucide-react';
+import { Upload, FileText, Sparkles, Loader2, AlertCircle, ShieldCheck, ShieldAlert, ShieldX, Timer, CheckCircle, TriangleAlert, Bug, Trash2, ChevronDown, SplitSquareHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '@/stores/app-store';
 import type { InvoiceRow } from '@/stores/app-store';
@@ -240,6 +240,47 @@ export function UploadTab() {
     const totalFiles = files.length;
     const newInvoices: InvoiceRow[] = [];
     const fileErrors: string[] = [];
+    let splitFileCount = 0;
+
+    // Map one /api/parse response (single- or split-invoice shape) to rows.
+    const rowsFromResponse = (data: Record<string, unknown>, fallbackName: string): InvoiceRow[] => {
+      const toRow = (inv: Record<string, unknown>): InvoiceRow => ({
+        id: inv.id as string,
+        filename: (inv.filename as string) || fallbackName,
+        vendor: (inv.vendor as string) ?? null,
+        invNumber: (inv.invoiceNumber as string) ?? null,
+        invDate: (inv.invoiceDate as string) ?? null,
+        dueDate: (inv.dueDate as string) ?? null,
+        amount: (inv.amount as number) ?? null,
+        vatAmount: (inv.vatAmount as number) ?? null,
+        total: (inv.total as number) ?? null,
+        currency: (inv.currency as string) ?? 'USD',
+        status: (inv.status as string) || 'done',
+        isDuplicate: (inv.isDuplicate as boolean) || false,
+        confidence: (inv.confidence as number) ?? null,
+        fieldConfidence: (inv.fieldConfidence as Record<string, number>) ?? null,
+        createdAt: (inv.createdAt as string) || new Date().toISOString(),
+        validationResults: (inv.validationResults as InvoiceRow['validationResults']) ?? null,
+        validationStatus: (inv.validationStatus as string) ?? null,
+        normalizedVendor: ((inv.normalizedData as Record<string, unknown>)?.vendor as string) ?? null,
+        normalizedInvDate: ((inv.normalizedData as Record<string, unknown>)?.invDate as string) ?? null,
+        normalizedTotal: ((inv.normalizedData as Record<string, unknown>)?.total as number) ?? null,
+        processingTime: (inv.processingTime as number) ?? null,
+        customFields: (inv.customFields as Record<string, unknown>) ?? null,
+        approvalStatus: (inv.approvalStatus as string) ?? null,
+      });
+
+      // Split response: { split: true, invoices: [...], errors: [...] }
+      if (data.split === true && Array.isArray(data.invoices)) {
+        const rows = (data.invoices as Record<string, unknown>[]).map(toRow);
+        const splitErrors = Array.isArray(data.errors) ? (data.errors as string[]) : [];
+        for (const e of splitErrors) {
+          fileErrors.push(`${fallbackName}: ${e}`);
+        }
+        return rows;
+      }
+      return [toRow(data)];
+    };
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -272,35 +313,22 @@ export function UploadTab() {
             fileErrors.push(`${file.name}: ${data.error}`);
             continue;
           }
+          if (data.code === 'SPLIT_LIMIT_EXCEEDED') {
+            fileErrors.push(
+              `${file.name}: contains ${data.detectedInvoices} invoices but only ${data.remaining} parse${data.remaining === 1 ? '' : 's'} left this month. Each invoice in a multi-invoice PDF uses one parse.`,
+            );
+            continue;
+          }
           fileErrors.push(`${file.name}: ${data.error || 'Error ' + res.status}`);
           continue;
         }
 
-        newInvoices.push({
-          id: data.id,
-          filename: data.filename || file.name,
-          vendor: data.vendor ?? null,
-          invNumber: data.invoiceNumber ?? null,
-          invDate: data.invoiceDate ?? null,
-          dueDate: data.dueDate ?? null,
-          amount: data.amount ?? null,
-          vatAmount: data.vatAmount ?? null,
-          total: data.total ?? null,
-          currency: data.currency ?? 'USD',
-          status: data.status || 'done',
-          isDuplicate: data.isDuplicate || false,
-          confidence: data.confidence ?? null,
-          fieldConfidence: data.fieldConfidence ?? null,
-          createdAt: data.createdAt || new Date().toISOString(),
-          validationResults: data.validationResults ?? null,
-          validationStatus: data.validationStatus ?? null,
-          normalizedVendor: data.normalizedData?.vendor ?? null,
-          normalizedInvDate: data.normalizedData?.invDate ?? null,
-          normalizedTotal: data.normalizedData?.total ?? null,
-          processingTime: data.processingTime ?? null,
-          customFields: data.customFields ?? null,
-          approvalStatus: data.approvalStatus ?? null,
-        });
+        const rows = rowsFromResponse(data, file.name);
+        if (data.split === true) {
+          splitFileCount += 1;
+          toast.success(`${file.name}: split into ${data.splitCount} invoices`);
+        }
+        newInvoices.push(...rows);
       } catch (err) {
         fileErrors.push(`${file.name}: Network error`);
       }
@@ -310,7 +338,8 @@ export function UploadTab() {
 
     if (newInvoices.length > 0) {
       setInvoices([...invoices, ...newInvoices]);
-      toast.success(`Parsed ${newInvoices.length} document${newInvoices.length > 1 ? 's' : ''}`);
+      const splitNote = splitFileCount > 0 ? ` (${splitFileCount} file${splitFileCount > 1 ? 's' : ''} split into multiple invoices)` : '';
+      toast.success(`Parsed ${newInvoices.length} document${newInvoices.length > 1 ? 's' : ''}${splitNote}`);
     }
 
     setResults(newInvoices);
@@ -517,7 +546,17 @@ export function UploadTab() {
                   <tbody>
                     {results.map((r) => (
                       <tr key={r.id} className="border-b last:border-0">
-                        <td className="px-4 py-2.5 font-medium">{r.vendor || 'Unknown'}</td>
+                        <td className="px-4 py-2.5 font-medium">
+                          <span className="flex items-center gap-1.5">
+                            {r.customFields && typeof r.customFields.splitPages === 'string' && r.customFields.splitPages !== 'unknown' && (
+                              <Badge variant="secondary" className="bg-amber-500/10 text-amber-600 dark:text-amber-400 gap-1 shrink-0" title={`Split from ${String(r.customFields.splitFrom || r.filename || '')} (pages ${String(r.customFields.splitPages)}) — this PDF contained multiple invoices`}>
+                                <SplitSquareHorizontal className="h-3 w-3" />
+                                p.{String(r.customFields.splitPages)}
+                              </Badge>
+                            )}
+                            <span className="truncate">{r.vendor || 'Unknown'}</span>
+                          </span>
+                        </td>
                         <td className="px-4 py-2.5 font-mono text-xs text-muted-foreground hidden md:table-cell">{r.invNumber || '-'}</td>
                         <td className="px-4 py-2.5 text-muted-foreground hidden sm:table-cell">{r.invDate || '-'}</td>
                         <td className="px-4 py-2.5 text-right font-medium">{(() => {
