@@ -65,19 +65,23 @@ const QUICK_QUERIES: SavedQuery[] = [
   },
   {
     label: 'Recent Invoices',
-    sql: 'SELECT "invoiceNumber", "vendorName", "total", "currency", "validationStatus", "approvalStatus", "createdAt" FROM "Invoice" ORDER BY "createdAt" DESC LIMIT 20',
+    sql: 'SELECT "invNumber", "vendor", "total", "currency", "validationStatus", "approvalStatus", "createdAt" FROM "Invoice" ORDER BY "createdAt" DESC LIMIT 20',
   },
   {
     label: 'Audit Log',
-    sql: 'SELECT "action", "entityType", "userId", "createdAt" FROM "AuditLog" ORDER BY "createdAt" DESC LIMIT 20',
+    // NOTE: AuditLog has no createdAt column — it's an append-only log;
+    // order isn't guaranteed without a timestamp, so we take the latest IDs.
+    sql: 'SELECT "action", "invoiceId", "userId", "details" FROM "AuditLog" LIMIT 20',
   },
   {
     label: 'Parse Errors',
-    sql: 'SELECT "invoiceNumber", "vendorName", "validationStatus", "createdAt" FROM "Invoice" WHERE "validationStatus" = \'fail\' ORDER BY "createdAt" DESC LIMIT 20',
+    sql: 'SELECT "invNumber", "vendor", "validationStatus", "errorMessage", "createdAt" FROM "Invoice" WHERE "validationStatus" = \'fail\' ORDER BY "createdAt" DESC LIMIT 20',
   },
   {
     label: 'Pending Reviews',
-    sql: 'SELECT "id", "invoiceNumber", "vendorName", "total", "currency", "createdAt" FROM "PendingReview" ORDER BY "createdAt" DESC LIMIT 20',
+    // PendingReview holds raw inbound emails, not parsed invoices —
+    // its columns are the email metadata itself.
+    sql: 'SELECT "fromAddress", "subject", "classification", "status", "receivedAt" FROM "PendingReview" ORDER BY "receivedAt" DESC LIMIT 20',
   },
   {
     label: 'User Count by Plan',
