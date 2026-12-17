@@ -205,7 +205,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   }
 
   const parseResult = await parseResponse.json();
-  const invoiceId = parseResult.id || parseResult.invoice?.id;
+  // Multi-invoice PDFs return { split: true, invoices: [...] } — use the
+  // first invoice as the primary reference; the full array is preserved in
+  // extractedData below so un-approve can still find every created invoice.
+  const invoiceId = parseResult.id || parseResult.invoice?.id || parseResult.invoices?.[0]?.id;
 
   // Note: email provenance (customFields.source='email' + email metadata) is
   // now set at invoice creation time inside /api/parse, NOT here. This means

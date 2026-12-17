@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { useAppStore } from '@/stores/app-store';
+import { InstallPrompt } from '@/components/dashboard/install-prompt';
 import type { InvoiceRow } from '@/stores/app-store';
 import { loadShortcuts, DEFAULT_SHORTCUTS } from '@/lib/shortcuts';
 
@@ -413,6 +414,9 @@ export function DashboardShell() {
         {activeDashTab === 'chat' && <ChatTab />}
         {activeDashTab === 'settings' && <SettingsTab />}
       </main>
+
+      {/* Opt-in PWA install prompt — dismissible, never forced (see component) */}
+      <InstallPrompt />
     </div>
   );
 }
